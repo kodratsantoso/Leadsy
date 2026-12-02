@@ -83,6 +83,11 @@ Route::get('version', function () {
     ]);
 });
 
+// ── Internal Signed Media Stream (used by Horizon worker in multi-pod K3s deployments) ──
+Route::get('transcripts/{transcript}/media-stream', [LeadTranscriptController::class, 'streamMediaSigned'])
+    ->name('api.transcripts.media-stream')
+    ->middleware('signed:relative');
+
 // ── Auth (public with strict rate limiting) ──
 Route::prefix('auth')->group(function () {
     Route::post('login', [AuthController::class, 'login'])->middleware('throttle:5,1');
@@ -667,6 +672,7 @@ Route::middleware(['session.timeout', 'auth:sanctum'])->group(function () {
     Route::delete('leads/{lead}/transcripts/{transcript}', [LeadTranscriptController::class, 'deleteTranscript'])->middleware('permission:leads.edit');
     Route::post('leads/{lead}/transcripts/{transcript}/evaluate', [LeadTranscriptController::class, 'evaluateTranscript'])->middleware('permission:leads.edit');
     Route::post('leads/{lead}/transcripts/{transcript}/retry-import', [LeadTranscriptController::class, 'retryImportTranscript'])->middleware('permission:leads.edit');
+    Route::get('leads/{lead}/transcripts/{transcript}/media', [LeadTranscriptController::class, 'downloadMedia'])->middleware('permission:leads.view');
     Route::get('leads/{lead}/evaluations', [LeadTranscriptController::class, 'getEvaluations'])->middleware('permission:leads.view');
     Route::get('leads/{lead}/follow-ups', [LeadActivityController::class, 'getFollowUps'])->middleware('permission:leads.view');
     Route::post('leads/{lead}/sync-lark', [\App\Http\Controllers\Api\LarkController::class, 'syncSingleLead'])->middleware('permission:leads.edit');

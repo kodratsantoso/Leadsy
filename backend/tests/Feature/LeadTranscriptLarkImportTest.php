@@ -173,4 +173,109 @@ class LeadTranscriptLarkImportTest extends TestCase
             'sentiment' => 'positive',
         ]);
     }
+
+    public function test_manual_respects_analyze_after_save_flag()
+    {
+        $response = $this->actingAs($this->user)
+            ->postJson("/api/leads/{$this->lead->id}/transcripts", [
+                'title' => 'Manual Draft Notes',
+                'source_type' => 'manual',
+                'transcript_text' => 'Client asked for a follow-up next week.',
+                'analyze_after_save' => false,
+            ]);
+
+        $response->assertStatus(201);
+        $data = $response->json('data');
+        $this->assertEquals('skipped', $data['evaluation_status']);
+        $this->assertEquals('TRANSCRIPT_IMPORTED', $data['import_status']);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_vtt_transcript_file_strips_timestamps_and_dispatches_ai()
+    {
+        \Illuminate\Support\Facades\Storage::fake('public');
+        \Illuminate\Support\Facades\Bus::fake();
+
+        $vttContent = "WEBVTT\n\n1\n00:00:01.000 --> 00:00:04.500\n<v Budi>Halo, kami butuh solusi CRM.</v>\n\n2\n00:00:05.000 --> 00:00:08.000\n<v Budi>Budget kami sekitar 150 juta.</v>\n";
+        $file = \Illuminate\Http\UploadedFile::fake()->createWithContent('meeting.vtt', $vttContent);
+
+        $response = $this->actingAs($this->user)
+            ->post("/api/leads/{$this->lead->id}/transcripts", [
+                'title' => 'Discovery VTT',
+                'source_type' => 'transcript',
+                'transcript_file' => $file,
+                'analyze_after_save' => '1',
+            ]);
+
+        $response->assertStatus(201);
+        $data = $response->json('data');
+        $this->assertStringContainsString('Budi: Halo, kami butuh solusi CRM.', $data['transcript_text']);
+        $this->assertStringNotContainsString('-->', $data['transcript_text']);
+        $this->assertStringNotContainsString('WEBVTT', $data['transcript_text']);
+    }
+
+    public function test_audio_upload_auto_transcribe_dispatches_stt_job_and_archive_mode_skips()
+    {
+        \Illuminate\Support\Facades\Storage::fake('public');
+
+        $audioAuto = \Illuminate\Http\UploadedFile::fake()->create('call.mp3', 100, 'audio/mpeg');
+        $resAuto = $this->actingAs($this->user)
+            ->post("/api/leads/{$this->lead->id}/transcripts", [
+                'title' => 'Recorded Call',
+                'source_type' => 'audio',
+                'transcript_file' => $audioAuto,
+                'auto_transcribe' => '1',
+                'analyze_after_save' => '1',
+            ]);
+
+        $resAuto->assertStatus(201);
+        $this->assertEquals('PENDING_TRANSCRIPTION', $resAuto->json('data.import_status'));
+        Queue::assertPushed(\App\Jobs\TranscribeMediaTranscriptJob::class);
+
+        $audioArchive = \Illuminate\Http\UploadedFile::fake()->create('archive.mp3', 100, 'audio/mpeg');
+        $resArchive = $this->actingAs($this->user)
+            ->post("/api/leads/{$this->lead->id}/transcripts", [
+                'title' => 'Archived Call',
+                'source_type' => 'audio',
+                'transcript_file' => $audioArchive,
+                'auto_transcribe' => '0',
+                'analyze_after_save' => '1',
+            ]);
+
+        $resArchive->assertStatus(201);
+        $this->assertEquals('MEDIA_ARCHIVED', $resArchive->json('data.import_status'));
+        $this->assertEquals('skipped', $resArchive->json('data.evaluation_status'));
+    }
+
+    public function test_failed_hooks_prevent_stuck_transcript_states()
+    {
+        $larkTr = $this->lead->transcripts()->create([
+            'title' => 'Stuck Lark Link',
+            'source_type' => 'link',
+            'source_url' => 'https://prasetia.sg.larkoffice.com/minutes/obcn12345678',
+            'import_status' => 'PROCESSING_IN_LARK',
+            'evaluation_status' => 'pending',
+            'recorded_at' => now(),
+        ]);
+
+        (new ImportLarkMeetingTranscriptJob($larkTr->id))->failed(new \RuntimeException('Max attempts exceeded'));
+        $larkTr->refresh();
+        $this->assertEquals('FAILED', $larkTr->import_status);
+        $this->assertEquals('failed', $larkTr->evaluation_status);
+        $this->assertStringContainsString('Max attempts exceeded', (string) $larkTr->import_error_message);
+
+        $aiTr = $this->lead->transcripts()->create([
+            'title' => 'Stuck AI Eval',
+            'source_type' => 'manual',
+            'transcript_text' => 'Long transcript text',
+            'import_status' => 'TRANSCRIPT_IMPORTED',
+            'evaluation_status' => 'analyzing',
+            'recorded_at' => now(),
+        ]);
+
+        (new \App\Jobs\AnalyzeTranscriptJob($aiTr->id))->failed(new \RuntimeException('Job timed out'));
+        $aiTr->refresh();
+        $this->assertEquals('failed', $aiTr->evaluation_status);
+        $this->assertStringContainsString('Job timed out', (string) $aiTr->import_error_message);
+    }
 }

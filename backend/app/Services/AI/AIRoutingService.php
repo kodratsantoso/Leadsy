@@ -40,6 +40,7 @@ class AIRoutingService
         'lead_enrichment_summary' => 'Lead Enrichment Summary',
         'lead_ai_profiling' => 'Lead AI Company Profiling',
         'meeting_summary' => 'Meeting Summary Generation',
+        'meeting_transcription' => 'Meeting Audio/Video Speech-to-Text',
 
         'lead_enrichment' => 'Lead Firmographic Enrichment',
         'lead_icp_matching' => 'Lead ICP Matching',

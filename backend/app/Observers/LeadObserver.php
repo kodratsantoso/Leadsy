@@ -43,9 +43,49 @@ class LeadObserver
             app(\App\Services\Sales\LeadInteractionRescoreService::class)->triggerRescore($lead, 'lead_field_updated');
         }
 
-        // Trigger Lark Minutes fetch & AI processing if meeting link is added/updated
+        // Trigger Lark Minutes fetch & AI processing if a valid Lark meeting link is added/updated directly on the lead
+        // (LeadTranscriptController::fetchTranscriptFromLink uses updateQuietly to prevent double-dispatch)
         if ($lead->wasChanged('meeting_link') && !empty($lead->meeting_link)) {
-            ProcessLarkMinutesLinkJob::dispatch((string) $lead->id, $lead->meeting_link);
+            $parsed = \App\Services\Lark\LarkMeetingUrlParser::parse($lead->meeting_link);
+            if ($parsed['valid']) {
+                $meetingId = $parsed['type'] === 'meetingId' ? $parsed['id'] : null;
+                $minuteToken = $parsed['type'] === 'minuteToken' ? $parsed['id'] : null;
+
+                $alreadyExists = $lead->transcripts()
+                    ->where(function ($q) use ($meetingId, $minuteToken, $lead) {
+                        if ($meetingId) {
+                            $q->orWhere('meeting_id', $meetingId);
+                        }
+                        if ($minuteToken) {
+                            $q->orWhere('minute_token', $minuteToken);
+                        }
+                        $q->orWhere('source_url', $lead->meeting_link);
+                    })
+                    ->exists();
+
+                if (!$alreadyExists) {
+                    $hasIntegration = LarkIntegration::where('tenant_id', $lead->tenant_id)
+                        ->where('is_active', true)
+                        ->exists();
+
+                    if ($hasIntegration) {
+                        $transcript = $lead->transcripts()->create([
+                            'title' => 'Lark Meeting Transcript',
+                            'meeting_type' => 'General',
+                            'meeting_id' => $meetingId,
+                            'minute_token' => $minuteToken,
+                            'source_type' => 'link',
+                            'source_provider' => 'LARK',
+                            'source_url' => $lead->meeting_link,
+                            'transcript_text' => '',
+                            'recorded_at' => now(),
+                            'evaluation_status' => 'pending',
+                            'import_status' => 'VALIDATING_LINK',
+                        ]);
+                        \App\Jobs\ImportLarkMeetingTranscriptJob::dispatch($transcript->id);
+                    }
+                }
+            }
         }
 
         // Trigger Lark Base Sync on ANY change to the lead data

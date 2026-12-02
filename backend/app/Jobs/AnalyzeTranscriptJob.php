@@ -18,7 +18,7 @@ class AnalyzeTranscriptJob implements ShouldQueue
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
     public $tries = 1;
-    public $timeout = 120; // AI calls can take a while
+    public $timeout = 180; // AI calls can take a while for long transcripts
 
     /**
      * Create a new job instance.
@@ -71,6 +71,26 @@ class AnalyzeTranscriptJob implements ShouldQueue
             ]);
             Log::error("AI analysis failed for transcript ID {$transcript->id}: " . $e->getMessage());
             $this->fail($e);
+        }
+    }
+
+    /**
+     * Guarantee timed-out or crashed AI jobs never leave a transcript stuck in analyzing/pending.
+     */
+    public function failed(?\Throwable $exception): void
+    {
+        $transcript = LeadTranscript::find($this->transcriptId);
+        if (!$transcript) {
+            return;
+        }
+
+        if (in_array($transcript->evaluation_status, ['pending', 'analyzing'], true)) {
+            $transcript->update([
+                'evaluation_status' => 'failed',
+                'import_error_message' => $exception
+                    ? 'Analisa AI gagal/timeout: ' . $exception->getMessage()
+                    : 'Analisa AI terhenti secara tidak terduga. Silakan klik Retry Analysis.',
+            ]);
         }
     }
     

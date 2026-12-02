@@ -1,10 +1,11 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
+import { Modal } from '@/components/ui/modal';
 import DateTimePicker from '@/components/ui/date-time-picker';
 import { AnalysisReportDialog } from '@/components/leads/reports/AnalysisReportDialog';
 import { apiFetch } from '@/lib/apiFetch';
@@ -22,16 +23,61 @@ import {
   Link as LinkIcon,
   Printer,
   Target,
+  Mic,
+  Play,
+  Download,
+  Pencil,
+  Clock,
 } from 'lucide-react';
 
 export const TRANSCRIPT_SOURCES: Record<string, string> = {
   manual: 'Manual / Copy-Paste',
-  link: 'Link',
+  link: 'Lark Meeting / Minutes Link',
   whatsapp: 'WhatsApp Conversation',
-  audio: 'Audio File',
-  video: 'Video File',
-  transcript: 'Transcript File',
+  audio: 'Audio File (AI Speech-to-Text)',
+  video: 'Video File (AI Speech-to-Text)',
+  transcript: 'Transcript File (.txt, .vtt, .srt, .docx, .pdf)',
 };
+
+const ACTIVE_IMPORT_STATUSES = [
+  'VALIDATING_LINK',
+  'RESOLVING_RECORDING',
+  'EXPORTING_TRANSCRIPT',
+  'PROCESSING_IN_LARK',
+  'PENDING_TRANSCRIPTION',
+  'TRANSCRIBING_MEDIA',
+];
+
+const STALLED_THRESHOLD_MS = 3 * 60 * 1000; // 3 minutes
+
+function isTimestampStalled(isoDate?: string | null): boolean {
+  if (!isoDate) return false;
+  const parsed = Date.parse(isoDate);
+  if (Number.isNaN(parsed)) return false;
+  return Date.now() - parsed > STALLED_THRESHOLD_MS;
+}
+
+function formatFileSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getFileAcceptForSource(sourceType: string): string {
+  switch (sourceType) {
+    case 'whatsapp':
+      return '.txt,.zip';
+    case 'audio':
+      return '.mp3,.wav,.m4a,.ogg,.aac,.flac,.opus,.amr,audio/*';
+    case 'video':
+      return '.mp4,.mov,.webm,.mkv,video/*';
+    case 'transcript':
+      return '.txt,.vtt,.srt,.docx,.pdf';
+    default:
+      return '.txt,.vtt,.srt,.docx,.pdf,audio/*,video/*';
+  }
+}
 
 interface TranscriptsTabProps {
   leadData: any;
@@ -49,6 +95,7 @@ interface TranscriptsTabProps {
   generateMeetingSummaryPdfMutation: any;
   deleteTranscriptMutation: any;
   storeTranscriptMutation: any;
+  updateTranscriptMutation?: any;
   showTranscriptForm: boolean;
   setShowTranscriptForm: React.Dispatch<React.SetStateAction<boolean>>;
   transcriptForm: any;
@@ -74,6 +121,7 @@ export function TranscriptsTab({
   generateMeetingSummaryPdfMutation,
   deleteTranscriptMutation,
   storeTranscriptMutation,
+  updateTranscriptMutation,
   showTranscriptForm,
   setShowTranscriptForm,
   transcriptForm,
@@ -83,6 +131,96 @@ export function TranscriptsTab({
   setShowPdfModal,
 }: TranscriptsTabProps) {
   const toast = useToast();
+  const leadId = leadData?.id ?? lead?.data?.id;
+
+  // Inline media preview blob URLs keyed by transcript ID
+  const [mediaPreviews, setMediaPreviews] = useState<Record<number, { url: string; mime: string }>>({});
+  const [loadingMediaId, setLoadingMediaId] = useState<number | null>(null);
+
+  // Edit / Paste transcript text modal state
+  const [editingTranscript, setEditingTranscript] = useState<any | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editMeetingType, setEditMeetingType] = useState('General');
+  const [editText, setEditText] = useState('');
+
+  // Revoke any created media blob URLs on unmount
+  useEffect(() => {
+    return () => {
+      Object.values(mediaPreviews).forEach((entry) => {
+        window.URL.revokeObjectURL(entry.url);
+      });
+    };
+  }, [mediaPreviews]);
+
+  const handleLoadMedia = async (tr: any, mode: 'play' | 'download') => {
+    if (!leadId) return;
+    setLoadingMediaId(tr.id);
+    try {
+      const res = await apiFetch(`/leads/${leadId}/transcripts/${tr.id}/media`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.fromError(err, 'File media tidak dapat dimuat dari storage.');
+        return;
+      }
+      const blob = await res.blob();
+      const objectUrl = window.URL.createObjectURL(blob);
+
+      if (mode === 'download') {
+        const a = document.createElement('a');
+        a.href = objectUrl;
+        a.download = tr.file_name || `transcript-${tr.id}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(objectUrl);
+      } else {
+        setMediaPreviews((prev) => {
+          if (prev[tr.id]) {
+            window.URL.revokeObjectURL(prev[tr.id].url);
+          }
+          return {
+            ...prev,
+            [tr.id]: {
+              url: objectUrl,
+              mime: tr.file_mime || blob.type || (tr.source_type === 'video' ? 'video/mp4' : 'audio/mpeg'),
+            },
+          };
+        });
+      }
+    } catch {
+      toast.error('Gagal mengambil file rekaman media.');
+    } finally {
+      setLoadingMediaId(null);
+    }
+  };
+
+  const openEditModal = (tr: any) => {
+    setEditingTranscript(tr);
+    setEditTitle(tr.title || '');
+    setEditMeetingType(tr.meeting_type || 'General');
+    setEditText(tr.transcript_text || '');
+  };
+
+  const handleSaveEdit = (analyzeAfterSave: boolean) => {
+    if (!editingTranscript || !updateTranscriptMutation) return;
+    updateTranscriptMutation.mutate(
+      {
+        transcriptId: editingTranscript.id,
+        title: editTitle.trim() || undefined,
+        meeting_type: editMeetingType,
+        transcript_text: editText,
+        analyze_after_save: analyzeAfterSave,
+      },
+      {
+        onSuccess: () => {
+          setEditingTranscript(null);
+        },
+      }
+    );
+  };
+
+  const isMediaSourceSelected = ['audio', 'video'].includes(transcriptForm.source_type);
+
   return (
     <div className="space-y-4">
       {/* Action bar */}
@@ -136,7 +274,7 @@ export function TranscriptsTab({
       {/* Add Transcript Form */}
       {showTranscriptForm && (
         <div className="rounded-xl border border-border bg-card p-5 space-y-4">
-          <h4 className="font-semibold text-sm">New Transcript</h4>
+          <h4 className="font-semibold text-sm text-foreground">New Transcript</h4>
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Title</label>
@@ -179,7 +317,13 @@ export function TranscriptsTab({
               <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Source Type</label>
               <Select
                 value={transcriptForm.source_type}
-                onChange={(e) => setTranscriptForm((f: any) => ({ ...f, source_type: e.target.value }))}
+                onChange={(e) =>
+                  setTranscriptForm((f: any) => ({
+                    ...f,
+                    source_type: e.target.value,
+                    transcript_file: null,
+                  }))
+                }
               >
                 {Object.entries(TRANSCRIPT_SOURCES).map(([val, label]) => (
                   <option key={val} value={val}>
@@ -200,51 +344,87 @@ export function TranscriptsTab({
                 Format: DD/MM/YYYY, HH:mm. Kosongkan untuk memakai waktu saat disimpan.
               </p>
             </div>
+
             {['video', 'audio', 'transcript', 'whatsapp'].includes(transcriptForm.source_type) && (
               <div className="sm:col-span-2">
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-                  {transcriptForm.source_type === 'whatsapp' ? 'File Export WhatsApp (.txt opsional)' : 'File'}
+                  {transcriptForm.source_type === 'whatsapp'
+                    ? 'File Export WhatsApp (.txt atau .zip opsional)'
+                    : transcriptForm.source_type === 'audio'
+                      ? 'File Audio Rekaman (.mp3, .wav, .m4a, .ogg, .aac, .flac — maks 64MB)'
+                      : transcriptForm.source_type === 'video'
+                        ? 'File Video Rekaman (.mp4, .mov, .webm, .mkv — maks 64MB)'
+                        : 'File Transkrip (.txt, .vtt, .srt, .docx, .pdf — maks 64MB)'}
                 </label>
                 <Input
+                  key={transcriptForm.source_type}
                   type="file"
-                  accept={transcriptForm.source_type === 'whatsapp' ? '.txt' : '.txt,.vtt,.srt,audio/*,video/*'}
+                  accept={getFileAcceptForSource(transcriptForm.source_type)}
                   onChange={(e) => {
                     const file = e.target.files?.[0] ?? null;
+                    if (file && file.size > 64 * 1024 * 1024) {
+                      toast.error('Ukuran file melebihi batas maksimal 64MB.');
+                      e.target.value = '';
+                      return;
+                    }
                     setTranscriptForm((f: any) => ({
                       ...f,
                       transcript_file: file,
-                      source_type: file?.type.startsWith('audio/')
-                        ? 'audio'
-                        : file?.type.startsWith('video/')
-                          ? 'video'
-                          : file && f.source_type !== 'whatsapp'
-                            ? 'transcript'
-                            : f.source_type,
                     }));
                   }}
                 />
+                {transcriptForm.transcript_file && (
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Dipilih: <span className="font-medium text-foreground">{transcriptForm.transcript_file.name}</span>{' '}
+                    ({formatFileSize(transcriptForm.transcript_file.size)})
+                  </p>
+                )}
               </div>
             )}
+
             {transcriptForm.source_type === 'link' && (
-              <div className="sm:col-span-2">
-                <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-                  Minutes / Meeting Link
+              <div className="sm:col-span-2 space-y-1.5">
+                <label className="block text-xs font-medium text-muted-foreground">
+                  Lark Minutes / Meeting Recording Link
                 </label>
                 <Input
                   value={transcriptForm.meeting_link}
                   onChange={(e) => setTranscriptForm((f: any) => ({ ...f, meeting_link: e.target.value }))}
-                  placeholder="https://..."
+                  placeholder="https://company.larksuite.com/minutes/obcn... atau https://company.larkoffice.com/minutes/..."
                 />
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  Mendukung domain <span className="font-medium text-foreground">*.larksuite.com</span>,{' '}
+                  <span className="font-medium text-foreground">*.larkoffice.com</span>, dan{' '}
+                  <span className="font-medium text-foreground">*.feishu.cn</span> (link Lark Minutes{' '}
+                  <code>/minutes/...</code> maupun link Meeting ID <code>?meetingId=...</code> / <code>/j/...</code>).
+                  Pastikan file Lark Minutes sudah selesai diproses &amp; dapat diakses oleh Leadsy Lark App.
+                </p>
               </div>
             )}
           </div>
 
-          {['audio', 'video'].includes(transcriptForm.source_type) && (
-            <div className="rounded-xl border border-blue-500/20 bg-blue-500/10 p-3 text-xs text-blue-400">
-              <p className="font-semibold">Informasi Arsip Rekaman Audio/Video</p>
-              <p className="mt-0.5 text-muted-foreground">
-                File audio/video yang diunggah disimpan sebagai arsip rekaman meeting. Untuk analisa otomatis AI saat ini, Anda dapat menggunakan transkrip teks (.txt/.vtt/.srt) atau menautkan link Lark Minutes.
-              </p>
+          {isMediaSourceSelected && (
+            <div className="rounded-xl border border-border bg-muted/40 p-3.5 space-y-2 text-xs">
+              <div className="flex items-start gap-2">
+                <Mic className="h-4 w-4 shrink-0 text-[var(--brand)] mt-0.5" />
+                <div>
+                  <p className="font-semibold text-foreground">
+                    AI Speech-to-Text Otomatis (AI Engine Leadsy)
+                  </p>
+                  <p className="mt-0.5 text-muted-foreground leading-relaxed">
+                    File {transcriptForm.source_type === 'audio' ? 'audio' : 'video'} yang diunggah akan otomatis ditranskrip menjadi teks oleh AI Engine Leadsy (Google Gemini / OpenAI yang aktif di AI Defaults), lalu dilanjutkan ke analisa Meeting Summary &amp; BANTC.
+                  </p>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 pt-1 text-xs font-medium text-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={transcriptForm.auto_transcribe !== false}
+                  onChange={(e) => setTranscriptForm((f: any) => ({ ...f, auto_transcribe: e.target.checked }))}
+                  className="h-4 w-4 rounded border-border"
+                />
+                Transkrip otomatis ke teks menggunakan AI Speech-to-Text setelah diunggah
+              </label>
             </div>
           )}
 
@@ -259,22 +439,26 @@ export function TranscriptsTab({
                 rows={8}
                 placeholder={
                   transcriptForm.source_type === 'whatsapp'
-                    ? 'Paste riwayat percakapan WhatsApp atau catatan pesan di sini...'
+                    ? 'Paste riwayat percakapan WhatsApp atau unggah file export WhatsApp (.txt / .zip) di atas...'
                     : 'Paste your meeting notes, call transcript, or conversation here...'
                 }
                 className="min-h-[160px] w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-[var(--brand)] focus-visible:ring-3 focus-visible:ring-[color:var(--brand)]/15"
               />
             </div>
           )}
-          <label className="flex items-center gap-2 text-xs text-muted-foreground">
-            <input
-              type="checkbox"
-              checked={transcriptForm.analyze_after_save}
-              onChange={(e) => setTranscriptForm((f: any) => ({ ...f, analyze_after_save: e.target.checked }))}
-              className="h-4 w-4 rounded border-border"
-            />
-            Analyze with AI after saving when text is available
-          </label>
+
+          {transcriptForm.source_type !== 'link' && (
+            <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
+              <input
+                type="checkbox"
+                checked={transcriptForm.analyze_after_save}
+                onChange={(e) => setTranscriptForm((f: any) => ({ ...f, analyze_after_save: e.target.checked }))}
+                className="h-4 w-4 rounded border-border"
+              />
+              Jalankan analisa AI Meeting Summary &amp; BANTC otomatis setelah teks transkrip tersedia
+            </label>
+          )}
+
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setShowTranscriptForm(false)}>
               Cancel
@@ -304,9 +488,13 @@ export function TranscriptsTab({
               }
             >
               {(storeTranscriptMutation.isPending || fetchTranscriptLinkMutation.isPending) && (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" />
               )}
-              {transcriptForm.source_type === 'link' ? 'Import & Analyze' : 'Save Transcript'}
+              {transcriptForm.source_type === 'link'
+                ? 'Import & Analyze'
+                : isMediaSourceSelected && transcriptForm.auto_transcribe !== false
+                  ? 'Upload & Transcribe'
+                  : 'Save Transcript'}
             </Button>
           </div>
         </div>
@@ -318,7 +506,7 @@ export function TranscriptsTab({
           <FileText className="mb-3 h-8 w-8 text-muted-foreground/40" />
           <p className="text-sm font-medium text-muted-foreground">No transcripts yet</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            Paste meeting notes or call transcripts and run AI analysis.
+            Paste meeting notes, link Lark Minutes, or upload audio/video recordings for AI transcription &amp; analysis.
           </p>
         </div>
       ) : (
@@ -328,16 +516,46 @@ export function TranscriptsTab({
               (ev: any) => ev.source_id === tr.id && ev.source_type?.endsWith('LeadTranscript')
             );
             const isExpanded = expandedEvalId === tr.id;
+            const hasText = Boolean(tr.transcript_text?.trim());
+            const isMediaRecord = ['audio', 'video'].includes(tr.source_type);
+            const isLinkRecord = tr.source_type === 'link';
+            const isActivelyImporting = ACTIVE_IMPORT_STATUSES.includes(tr.import_status);
+            const isTranscribing = ['PENDING_TRANSCRIPTION', 'TRANSCRIBING_MEDIA'].includes(tr.import_status);
+            const isStalled =
+              (isActivelyImporting || tr.evaluation_status === 'analyzing' || (tr.evaluation_status === 'pending' && (hasText || isLinkRecord || isTranscribing))) &&
+              isTimestampStalled(tr.updated_at || tr.created_at);
+
+            const evalBadgeVariant =
+              tr.evaluation_status === 'evaluated'
+                ? 'success'
+                : tr.evaluation_status === 'failed'
+                  ? 'danger'
+                  : tr.evaluation_status === 'skipped'
+                    ? 'neutral'
+                    : 'warning';
+
+            const evalBadgeLabel =
+              tr.evaluation_status === 'pending'
+                ? isTranscribing
+                  ? 'Waiting STT'
+                  : 'Queued'
+                : tr.evaluation_status === 'analyzing'
+                  ? 'Analyzing...'
+                  : tr.evaluation_status === 'skipped'
+                    ? 'Not Analyzed'
+                    : tr.evaluation_status;
+
             return (
               <div key={tr.id} className="rounded-xl border border-border bg-card overflow-hidden">
                 {/* Header */}
-                <div className="flex items-start justify-between gap-3 p-4">
-                  <div className="space-y-1">
-                    {tr.title && <p className="text-sm font-semibold">{tr.title}</p>}
+                <div className="flex flex-wrap items-start justify-between gap-3 p-4">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    {tr.title && <p className="text-sm font-semibold text-foreground">{tr.title}</p>}
                     <div className="flex items-center gap-2 flex-wrap">
                       {tr.meeting_type && <Badge variant="info">{tr.meeting_type}</Badge>}
                       {tr.meeting_type &&
                         ![
+                          'general',
                           'discovery',
                           'demo',
                           'follow-up',
@@ -350,14 +568,45 @@ export function TranscriptsTab({
                           </Badge>
                         )}
                       <Badge variant="neutral">{TRANSCRIPT_SOURCES[tr.source_type] ?? tr.source_type}</Badge>
-                      {tr.source_type === 'link' && tr.import_status && !['COMPLETED', 'TRANSCRIPT_IMPORTED'].includes(tr.import_status) && (
-                        <Badge variant={tr.import_status === 'FAILED' ? 'danger' : 'warning'}>
-                          {tr.import_status === 'FAILED' ? 'Import Failed' : `Importing: ${tr.import_status}`}
+
+                      {/* Import / Transcription status badge */}
+                      {tr.import_status &&
+                        !['COMPLETED', 'TRANSCRIPT_IMPORTED'].includes(tr.import_status) && (
+                          <Badge
+                            variant={
+                              tr.import_status === 'FAILED'
+                                ? 'danger'
+                                : tr.import_status === 'MEDIA_ARCHIVED'
+                                  ? 'neutral'
+                                  : 'warning'
+                            }
+                          >
+                            {tr.import_status === 'FAILED'
+                              ? isMediaRecord
+                                ? 'Transcription Failed'
+                                : 'Import Failed'
+                              : tr.import_status === 'MEDIA_ARCHIVED'
+                                ? 'Media Archived'
+                                : tr.import_status === 'PENDING_TRANSCRIPTION'
+                                  ? 'STT Queued'
+                                  : tr.import_status === 'TRANSCRIBING_MEDIA'
+                                    ? 'Transcribing...'
+                                    : tr.import_status === 'PROCESSING_IN_LARK'
+                                      ? 'Waiting Lark AI'
+                                      : `Importing: ${tr.import_status}`}
+                          </Badge>
+                        )}
+
+                      {/* Evaluation status badge */}
+                      <Badge variant={evalBadgeVariant}>{evalBadgeLabel}</Badge>
+
+                      {isStalled && (
+                        <Badge variant="danger" className="gap-1">
+                          <Clock className="h-3 w-3" />
+                          Proses Lama / Stalled
                         </Badge>
                       )}
-                      <Badge variant={tr.evaluation_status === 'evaluated' ? 'success' : tr.evaluation_status === 'failed' ? 'danger' : 'warning'}>
-                        {tr.evaluation_status === 'pending' ? 'Queued' : tr.evaluation_status === 'analyzing' ? 'Analyzing...' : tr.evaluation_status}
-                      </Badge>
+
                       {tr.documents?.length > 0 && (
                         <Badge variant={tr.documents[0].generation_status === 'success' ? 'success' : 'neutral'}>
                           PDF: {tr.documents[0].generation_status}
@@ -385,16 +634,61 @@ export function TranscriptsTab({
                     <p className="text-xs text-muted-foreground">
                       {new Date(tr.recorded_at ?? tr.created_at).toLocaleString()}
                       {tr.file_name ? ` · ${tr.file_name}` : ''}
+                      {tr.file_size ? ` (${formatFileSize(tr.file_size)})` : ''}
                     </p>
-                    {tr.evaluation_status === 'failed' && tr.import_error_message && (
-                      <p className="mt-1.5 text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 px-2.5 py-1.5 rounded-lg leading-relaxed">
-                        <span className="font-semibold text-rose-300">AI Error:</span> {tr.import_error_message}
+                    {tr.evaluation_status === 'failed' && tr.import_error_message && hasText && (
+                      <p className="mt-1.5 text-xs text-[var(--status-danger)] bg-[color-mix(in_oklch,var(--status-danger)_10%,transparent)] border border-[color-mix(in_oklch,var(--status-danger)_25%,transparent)] px-2.5 py-1.5 rounded-lg leading-relaxed">
+                        <span className="font-semibold">AI Error:</span> {tr.import_error_message}
                       </p>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {/* Link-based transcript importing state */}
-                    {tr.source_type === 'link' && !tr.transcript_text?.trim() ? (
+
+                  {/* Action Buttons */}
+                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                    {/* Media play & download buttons when media file exists */}
+                    {isMediaRecord && tr.file_path && (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => handleLoadMedia(tr, 'play')}
+                          disabled={loadingMediaId === tr.id}
+                          title="Putar rekaman audio/video"
+                        >
+                          {loadingMediaId === tr.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin mr-1" />
+                          ) : (
+                            <Play className="h-3 w-3 mr-1" />
+                          )}
+                          Play
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => handleLoadMedia(tr, 'download')}
+                          disabled={loadingMediaId === tr.id}
+                          title="Unduh file media"
+                        >
+                          <Download className="h-3 w-3" />
+                        </Button>
+                      </>
+                    )}
+
+                    {/* Edit / Paste transcript text button */}
+                    {updateTranscriptMutation && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => openEditModal(tr)}
+                        title={hasText ? 'Edit teks transkrip' : 'Tambahkan teks transkrip secara manual'}
+                      >
+                        <Pencil className="h-3 w-3 mr-1" />
+                        {hasText ? 'Edit' : 'Tambah Teks'}
+                      </Button>
+                    )}
+
+                    {/* Link or Media-STT importing/transcribing state when text is not ready yet */}
+                    {(isLinkRecord || (isMediaRecord && tr.file_path)) && !hasText ? (
                       tr.import_status === 'FAILED' ? (
                         <Button
                           variant="outline"
@@ -407,22 +701,38 @@ export function TranscriptsTab({
                           ) : (
                             <RefreshCw className="h-3 w-3 mr-1" />
                           )}
-                          Retry Import
+                          {isMediaRecord ? 'Retry Transcribe' : 'Retry Import'}
+                        </Button>
+                      ) : isMediaRecord && tr.import_status === 'MEDIA_ARCHIVED' ? (
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => retryImportTranscriptMutation?.mutate(tr.id)}
+                          disabled={retryImportTranscriptMutation?.isPending}
+                          title="Jalankan AI Speech-to-Text untuk file ini"
+                        >
+                          {retryImportTranscriptMutation?.isPending ? (
+                            <Loader2 className="h-3 w-3 animate-spin mr-1" />
+                          ) : (
+                            <Mic className="h-3 w-3 mr-1" />
+                          )}
+                          Transcribe with AI
                         </Button>
                       ) : (
                         <div className="flex items-center gap-1">
                           <Button variant="outline" size="xs" disabled>
                             <Loader2 className="h-3 w-3 animate-spin mr-1" />
-                            Importing...
+                            {isMediaRecord ? 'Transcribing...' : 'Importing...'}
                           </Button>
                           <Button
-                            variant="ghost"
+                            variant={isStalled ? 'outline' : 'ghost'}
                             size="xs"
-                            title="Retry import if stalled"
+                            title={isMediaRecord ? 'Ulangi AI Speech-to-Text jika macet' : 'Ulangi import jika macet'}
                             onClick={() => retryImportTranscriptMutation?.mutate(tr.id)}
                             disabled={retryImportTranscriptMutation?.isPending}
                           >
                             <RefreshCw className="h-3 w-3" />
+                            {isStalled && <span className="ml-1">Retry</span>}
                           </Button>
                         </div>
                       )
@@ -435,38 +745,43 @@ export function TranscriptsTab({
                           evaluateTranscriptMutation.mutate(tr.id);
                         }}
                         disabled={
-                          (evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
-                          evaluatingTranscriptId === tr.id ||
-                          tr.evaluation_status === 'analyzing' ||
-                          tr.evaluation_status === 'pending' ||
-                          !tr.transcript_text?.trim()
+                          !hasText ||
+                          (!isStalled &&
+                            ((evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
+                              tr.evaluation_status === 'analyzing' ||
+                              tr.evaluation_status === 'pending'))
                         }
                         title={
-                          tr.evaluation_status === 'pending' || evaluatingTranscriptId === tr.id
-                            ? 'AI analysis is queued and running automatically in the background'
-                            : !tr.transcript_text?.trim()
-                              ? 'Add transcript text before AI analysis'
-                              : undefined
+                          !hasText
+                            ? 'Tambahkan teks transkrip sebelum menjalankan analisa AI'
+                            : isStalled
+                              ? 'Proses terdeteksi lama — klik untuk menjalankan ulang analisa AI'
+                              : tr.evaluation_status === 'pending'
+                                ? 'Analisa AI sedang dalam antrean worker'
+                                : undefined
                         }
                       >
-                        {(evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
-                        evaluatingTranscriptId === tr.id ||
-                        tr.evaluation_status === 'analyzing' ||
-                        tr.evaluation_status === 'pending' ? (
+                        {!isStalled &&
+                        ((evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
+                          tr.evaluation_status === 'analyzing' ||
+                          tr.evaluation_status === 'pending') ? (
                           <Loader2 className="h-3 w-3 animate-spin mr-1" />
                         ) : (
                           <Sparkles className="h-3 w-3 mr-1" />
                         )}
-                        {(evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
-                        tr.evaluation_status === 'analyzing'
-                          ? 'Analysing...'
-                          : tr.evaluation_status === 'pending' || evaluatingTranscriptId === tr.id
-                            ? 'AI Queued...'
-                            : tr.evaluation_status === 'failed'
-                              ? 'Retry Analysis'
-                              : 'Analyse with AI'}
+                        {isStalled
+                          ? 'Retry Analysis'
+                          : (evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
+                              tr.evaluation_status === 'analyzing'
+                            ? 'Analysing...'
+                            : tr.evaluation_status === 'pending'
+                              ? 'AI Queued...'
+                              : tr.evaluation_status === 'failed'
+                                ? 'Retry Analysis'
+                                : 'Analyse with AI'}
                       </Button>
                     ) : null}
+
                     {evaluation && (
                       <>
                         <Button
@@ -477,20 +792,23 @@ export function TranscriptsTab({
                             evaluateTranscriptMutation.mutate(tr.id);
                           }}
                           disabled={
-                            (evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
-                            tr.evaluation_status === 'analyzing' ||
-                            !tr.transcript_text?.trim()
+                            !hasText ||
+                            (!isStalled &&
+                              ((evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
+                                tr.evaluation_status === 'analyzing'))
                           }
                           title="Re-run AI Analysis"
                         >
-                          {(evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
-                          tr.evaluation_status === 'analyzing' ? (
+                          {!isStalled &&
+                          ((evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
+                            tr.evaluation_status === 'analyzing') ? (
                             <Loader2 className="h-3 w-3 animate-spin mr-1" />
                           ) : (
                             <RefreshCw className="h-3 w-3 mr-1" />
                           )}
-                          {(evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
-                          tr.evaluation_status === 'analyzing'
+                          {!isStalled &&
+                          ((evaluateTranscriptMutation.isPending && evaluatingTranscriptId === tr.id) ||
+                            tr.evaluation_status === 'analyzing')
                             ? 'Analysing...'
                             : 'Re-analyse'}
                         </Button>
@@ -524,7 +842,7 @@ export function TranscriptsTab({
                               const url = window.URL.createObjectURL(blob);
                               setPdfPreviewUrl(url);
                               setShowPdfModal(true);
-                            } catch (error) {
+                            } catch {
                               toast.error('The PDF preview could not be loaded.');
                             }
                           }}
@@ -581,7 +899,7 @@ export function TranscriptsTab({
                             ) : (
                               <RefreshCw className="h-3.5 w-3.5" />
                             )}
-                            Sync & Push to Lark
+                            Sync &amp; Push to Lark
                           </span>
                         </Button>
                       </>
@@ -590,36 +908,60 @@ export function TranscriptsTab({
                       onClick={() => deleteTranscriptMutation.mutate(tr.id)}
                       disabled={deleteTranscriptMutation.isPending}
                       className="rounded p-1 text-muted-foreground hover:bg-[color-mix(in_oklch,var(--status-danger)_10%,transparent)] hover:text-[var(--status-danger)]"
+                      title="Delete transcript"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
 
-                {/* Transcript text preview */}
+                {/* Inline Media Player (when Play is clicked) */}
+                {mediaPreviews[tr.id] && (
+                  <div className="border-t border-border px-4 py-3 bg-muted/30">
+                    {tr.source_type === 'video' ? (
+                      <video
+                        controls
+                        className="w-full max-h-72 rounded-lg bg-black"
+                        src={mediaPreviews[tr.id].url}
+                      />
+                    ) : (
+                      <audio controls className="w-full" src={mediaPreviews[tr.id].url} />
+                    )}
+                  </div>
+                )}
+
+                {/* Transcript text preview / live progress */}
                 <div className="border-t border-border px-4 py-3 bg-muted/20">
-                  {tr.transcript_text ? (
+                  {hasText ? (
                     <p className="text-xs text-muted-foreground line-clamp-3 whitespace-pre-wrap">
                       {tr.transcript_text}
                     </p>
                   ) : tr.import_status === 'FAILED' ? (
-                    <div className="flex items-center gap-1.5 text-xs text-[var(--status-danger)]">
-                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <div className="flex items-start gap-1.5 text-xs text-[var(--status-danger)]">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                       <span>
-                        Gagal mengimpor transkrip{tr.import_error_message ? `: ${tr.import_error_message}` : '.'} Klik tombol "Retry Import" untuk mencoba kembali.
+                        {isMediaRecord ? 'Gagal mentranskrip media' : 'Gagal mengimpor transkrip'}
+                        {tr.import_error_message ? `: ${tr.import_error_message}` : '.'}{' '}
+                        Klik tombol &quot;{isMediaRecord ? 'Retry Transcribe' : 'Retry Import'}&quot; atau tambahkan teks secara manual.
                       </span>
                     </div>
-                  ) : ['VALIDATING_LINK', 'RESOLVING_RECORDING', 'EXPORTING_TRANSCRIPT', 'PROCESSING_IN_LARK'].includes(tr.import_status) ? (
-                    <div className="flex items-center gap-1.5 text-xs text-[var(--status-warning)]">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                  ) : ACTIVE_IMPORT_STATUSES.includes(tr.import_status) ? (
+                    <div className="flex items-start gap-1.5 text-xs text-[var(--status-warning)]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 mt-0.5" />
                       <span>
                         {tr.import_status === 'VALIDATING_LINK' && 'Sedang memvalidasi tautan meeting Lark...'}
                         {tr.import_status === 'RESOLVING_RECORDING' && 'Sedang menghubungkan rekaman dan Lark Minutes...'}
                         {tr.import_status === 'EXPORTING_TRANSCRIPT' && 'Sedang mengekstrak teks transkrip dari Lark Minutes...'}
-                        {tr.import_status === 'PROCESSING_IN_LARK' && 'Transkrip masih diproses oleh AI Lark. Akan dicoba ulang otomatis...'}
+                        {tr.import_status === 'PROCESSING_IN_LARK' &&
+                          (tr.import_error_message || 'Transkrip masih diproses oleh AI Lark. Akan dicoba ulang otomatis...')}
+                        {tr.import_status === 'PENDING_TRANSCRIPTION' &&
+                          'File media masuk antrean AI Speech-to-Text (AI Engine Leadsy)...'}
+                        {tr.import_status === 'TRANSCRIBING_MEDIA' &&
+                          'Sedang mentranskrip audio/video menggunakan AI Engine Leadsy...'}
+                        {isStalled && ' (Terdeteksi berjalan lebih dari 3 menit — klik tombol Retry di kanan jika macet.)'}
                       </span>
                     </div>
-                  ) : tr.source_type === 'link' ? (
+                  ) : isLinkRecord ? (
                     <p className="text-xs text-muted-foreground">
                       Menunggu pengambilan transkrip dari tautan meeting Lark.
                     </p>
@@ -629,7 +971,7 @@ export function TranscriptsTab({
                     </p>
                   ) : (
                     <p className="text-xs text-muted-foreground">
-                      File media tersimpan sebagai arsip rekaman. Tambahkan transkrip teks jika ingin dianalisis AI.
+                      File media tersimpan sebagai arsip rekaman. Klik &quot;Transcribe with AI&quot; untuk transkripsi otomatis atau &quot;Tambah Teks&quot; untuk input manual.
                     </p>
                   )}
                 </div>
@@ -661,7 +1003,7 @@ export function TranscriptsTab({
                               <span>{item.icon}</span> {item.label}
                             </span>
                             <p
-                              className="text-[11px] font-medium mt-0.5 line-clamp-2"
+                              className="text-[11px] font-medium mt-0.5 line-clamp-2 text-foreground"
                               title={item.val || 'Not mentioned'}
                             >
                               {item.val || <span className="text-muted-foreground/50 italic">Not mentioned</span>}
@@ -678,7 +1020,7 @@ export function TranscriptsTab({
                   <div className="border-t border-border bg-[color-mix(in_oklch,var(--brand)_4%,transparent)] p-4 space-y-4">
                     <div className="flex items-center gap-2">
                       <Sparkles className="h-4 w-4 text-[var(--brand)]" />
-                      <h4 className="font-semibold text-sm">AI Transcript Analysis</h4>
+                      <h4 className="font-semibold text-sm text-foreground">AI Transcript Analysis</h4>
                     </div>
 
                     <AnalysisReportDialog
@@ -701,7 +1043,7 @@ export function TranscriptsTab({
                             let response: any = {};
                             try {
                               response = JSON.parse(responseStr);
-                            } catch (e) {
+                            } catch {
                               response = {};
                             }
 
@@ -817,7 +1159,7 @@ export function TranscriptsTab({
                               a.click();
                               a.remove();
                               window.URL.revokeObjectURL(url);
-                            } catch (error) {
+                            } catch {
                               toast.error('The PDF could not be downloaded.');
                             }
                           }}
@@ -834,6 +1176,71 @@ export function TranscriptsTab({
           })}
         </div>
       )}
+
+      {/* Edit / Add Transcript Text Modal */}
+      <Modal
+        open={Boolean(editingTranscript)}
+        onOpenChange={(open) => !open && setEditingTranscript(null)}
+        title={editingTranscript?.transcript_text?.trim() ? 'Edit Meeting Transcript' : 'Tambahkan Teks Transkrip'}
+        description="Perbarui judul, tipe meeting, atau tempelkan teks transkrip secara manual untuk dianalisa AI."
+        size="lg"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setEditingTranscript(null)}>
+              Batal
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => handleSaveEdit(false)}
+              disabled={updateTranscriptMutation?.isPending}
+            >
+              Simpan Saja
+            </Button>
+            <Button
+              onClick={() => handleSaveEdit(true)}
+              disabled={updateTranscriptMutation?.isPending || !editText.trim()}
+            >
+              {updateTranscriptMutation?.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              Simpan &amp; Analisa AI
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Title</label>
+              <Input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} placeholder="Meeting title" />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Meeting Type</label>
+              <Select value={editMeetingType} onChange={(e) => setEditMeetingType(e.target.value)}>
+                <option value="General">General</option>
+                <option value="Discovery">Discovery</option>
+                <option value="Demo">Demo</option>
+                <option value="Follow-up">Follow-up</option>
+                <option value="Proposal Discussion">Proposal Discussion</option>
+                <option value="Closing Discussion">Closing Discussion</option>
+                <option value="Handover to CSM">Handover to CSM</option>
+              </Select>
+            </div>
+          </div>
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Transcript Text</label>
+            <textarea
+              value={editText}
+              onChange={(e) => setEditText(e.target.value)}
+              rows={12}
+              placeholder="Tempelkan atau edit isi transkrip percakapan meeting di sini..."
+              className="min-h-[240px] w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-[var(--brand)] focus-visible:ring-3 focus-visible:ring-[color:var(--brand)]/15"
+            />
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

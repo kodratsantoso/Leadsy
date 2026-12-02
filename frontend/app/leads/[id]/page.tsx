@@ -706,6 +706,7 @@ export default function LeadDetailPage() {
     transcript_file: null as File | null,
     meeting_link: '',
     analyze_after_save: true,
+    auto_transcribe: true,
     meeting_type: 'General',
   });
   const [evaluatingTranscriptId, setEvaluatingTranscriptId] = useState<number | null>(null);
@@ -870,12 +871,26 @@ export default function LeadDetailPage() {
       if (!query.state.data) return false;
       const data = (query.state.data as any).data || [];
       if (!Array.isArray(data)) return false;
-      const isProcessing = data.some((t: any) => 
-        ['VALIDATING_LINK', 'RESOLVING_RECORDING', 'EXPORTING_TRANSCRIPT', 'ANALYZING'].includes(t.import_status) ||
-        t.evaluation_status === 'pending' || t.evaluation_status === 'analyzing'
-      );
+      const isProcessing = data.some((t: any) => {
+        const activeImport = [
+          'VALIDATING_LINK',
+          'RESOLVING_RECORDING',
+          'EXPORTING_TRANSCRIPT',
+          'PROCESSING_IN_LARK',
+          'PENDING_TRANSCRIPTION',
+          'TRANSCRIBING_MEDIA',
+          'ANALYZING',
+        ].includes(t.import_status);
+        const activeEval =
+          t.evaluation_status === 'analyzing' ||
+          (t.evaluation_status === 'pending' &&
+            (Boolean(t.transcript_text?.trim()) ||
+              t.source_type === 'link' ||
+              ['PENDING_TRANSCRIPTION', 'TRANSCRIBING_MEDIA'].includes(t.import_status)));
+        return activeImport || activeEval;
+      });
       return isProcessing ? 3000 : false;
-    }
+    },
   });
 
   // Fetch evaluations alongside transcripts
@@ -1422,11 +1437,13 @@ export default function LeadDetailPage() {
             if (data.meeting_type) formData.append('meeting_type', data.meeting_type);
             const recordedAt = toApiDateTime(data.recorded_at);
             if (data.recorded_at && !recordedAt) {
-               throw new Error('Recorded At harus memakai format DD/MM/YYYY, HH:mm. Contoh: 21/05/2026, 17:37');
+              throw new Error('Recorded At harus memakai format DD/MM/YYYY, HH:mm. Contoh: 21/05/2026, 17:37');
             }
             if (recordedAt) formData.append('recorded_at', recordedAt);
             if (data.transcript_text) formData.append('transcript_text', data.transcript_text);
             if (data.meeting_link) formData.append('meeting_link', data.meeting_link);
+            formData.append('analyze_after_save', data.analyze_after_save ? '1' : '0');
+            formData.append('auto_transcribe', data.auto_transcribe !== false ? '1' : '0');
             formData.append('transcript_file', data.transcript_file);
             return formData;
           })(),
@@ -1435,6 +1452,8 @@ export default function LeadDetailPage() {
           body: JSON.stringify({
             ...data,
             transcript_file: undefined,
+            analyze_after_save: Boolean(data.analyze_after_save),
+            auto_transcribe: data.auto_transcribe !== false,
             recorded_at: (() => {
               const recordedAt = toApiDateTime(data.recorded_at);
               if (data.recorded_at && !recordedAt) {
@@ -1454,16 +1473,73 @@ export default function LeadDetailPage() {
     onSuccess: (payload) => {
       refetchTranscripts();
       setShowTranscriptForm(false);
-      setTranscriptForm({ title: '', source_type: 'manual', activity_id: '', recorded_at: '', transcript_text: '', transcript_file: null, meeting_link: '', analyze_after_save: true, meeting_type: 'General' });
-      setTranscriptFeedback({ type: 'success', msg: 'Transcript saved successfully.' });
-      if (transcriptForm.analyze_after_save && payload?.data?.id && payload?.data?.transcript_text?.trim()) {
-        // Backend storeTranscript automatically queued the AI analysis pipeline; avoid duplicate dispatch
+      setTranscriptForm({
+        title: '',
+        source_type: 'manual',
+        activity_id: '',
+        recorded_at: '',
+        transcript_text: '',
+        transcript_file: null,
+        meeting_link: '',
+        analyze_after_save: true,
+        auto_transcribe: true,
+        meeting_type: 'General',
+      });
+      const status = payload?.data?.import_status;
+      const msg =
+        status === 'PENDING_TRANSCRIPTION'
+          ? 'File audio/video diunggah. AI Speech-to-Text sedang memproses transkripsi di background.'
+          : status === 'MEDIA_ARCHIVED'
+            ? 'File media berhasil disimpan sebagai arsip.'
+            : 'Transcript saved successfully.';
+      setTranscriptFeedback({ type: 'success', msg });
+      if (payload?.data?.id && ['pending', 'analyzing'].includes(payload?.data?.evaluation_status)) {
         setEvaluatingTranscriptId(payload.data.id);
+      }
+      setTimeout(() => setTranscriptFeedback(null), 5000);
+    },
+    onError: (err: any) => {
+      setTranscriptFeedback({ type: 'error', msg: err.message || 'Failed to save transcript.' });
+    },
+  });
+
+  const updateTranscriptMutation = useMutation({
+    mutationFn: async ({
+      transcriptId,
+      title,
+      meeting_type,
+      transcript_text,
+      analyze_after_save,
+    }: {
+      transcriptId: number;
+      title?: string;
+      meeting_type?: string;
+      transcript_text?: string;
+      analyze_after_save?: boolean;
+    }) => {
+      const r = await apiFetch(`/leads/${leadId}/transcripts/${transcriptId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, meeting_type, transcript_text, analyze_after_save }),
+      });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(firstErrorMessage(err, `Failed to update transcript (${r.status})`));
+      }
+      return r.json();
+    },
+    onSuccess: (payload, vars) => {
+      refetchTranscripts();
+      if (vars.analyze_after_save && payload?.data?.id) {
+        setEvaluatingTranscriptId(payload.data.id);
+        setTranscriptFeedback({ type: 'success', msg: 'Transkrip diperbarui dan analisa AI telah dijadwalkan.' });
+      } else {
+        setTranscriptFeedback({ type: 'success', msg: 'Transkrip berhasil diperbarui.' });
       }
       setTimeout(() => setTranscriptFeedback(null), 4000);
     },
     onError: (err: any) => {
-      setTranscriptFeedback({ type: 'error', msg: err.message || 'Failed to save transcript.' });
+      setTranscriptFeedback({ type: 'error', msg: err.message || 'Failed to update transcript.' });
     },
   });
 
@@ -1484,10 +1560,12 @@ export default function LeadDetailPage() {
       return r.json();
     },
     onSuccess: (_, transcriptId) => {
+      // Keep evaluatingTranscriptId active while background polling tracks pending -> analyzing -> evaluated
+      setEvaluatingTranscriptId(transcriptId);
       refetchTranscripts();
       refetchEvaluations();
-      setEvaluatingTranscriptId(null);
-      setExpandedEvalId(transcriptId);
+      setTranscriptFeedback({ type: 'success', msg: 'Analisa AI dijadwalkan dan sedang diproses di background.' });
+      setTimeout(() => setTranscriptFeedback(null), 4000);
     },
     onError: (err: any) => {
       setEvaluatingTranscriptId(null);
@@ -1532,8 +1610,19 @@ export default function LeadDetailPage() {
       refetchTranscripts();
       refetchEvaluations();
       setShowTranscriptForm(false);
-      setTranscriptForm({ title: '', source_type: 'manual', activity_id: '', recorded_at: '', transcript_text: '', transcript_file: null, meeting_link: '', analyze_after_save: true, meeting_type: 'General' });
-      setTranscriptFeedback({ type: 'success', msg: 'Transcript import started from link successfully.' });
+      setTranscriptForm({
+        title: '',
+        source_type: 'manual',
+        activity_id: '',
+        recorded_at: '',
+        transcript_text: '',
+        transcript_file: null,
+        meeting_link: '',
+        analyze_after_save: true,
+        auto_transcribe: true,
+        meeting_type: 'General',
+      });
+      setTranscriptFeedback({ type: 'success', msg: 'Import transkrip dari Lark telah dimulai di background.' });
     },
     onError: (err: any) => {
       setTranscriptFeedback({ type: 'error', msg: err.message || 'Failed to fetch transcript from link.' });
@@ -2401,6 +2490,7 @@ export default function LeadDetailPage() {
           generateMeetingSummaryPdfMutation={generateMeetingSummaryPdfMutation}
           deleteTranscriptMutation={deleteTranscriptMutation}
           storeTranscriptMutation={storeTranscriptMutation}
+          updateTranscriptMutation={updateTranscriptMutation}
           showTranscriptForm={showTranscriptForm}
           setShowTranscriptForm={setShowTranscriptForm}
           transcriptForm={transcriptForm}

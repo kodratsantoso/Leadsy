@@ -57,6 +57,16 @@ class LarkMeetingUrlParserTest extends TestCase
         $this->assertEquals('113975432', $result['id']);
     }
 
+    public function test_it_parses_larkoffice_minute_url()
+    {
+        $url = 'https://prasetia.sg.larkoffice.com/minutes/obcn7m0x5544s_abc-123?from=from_copylink&token=longerquerytoken';
+        $result = LarkMeetingUrlParser::parse($url);
+
+        $this->assertTrue($result['valid']);
+        $this->assertEquals('minuteToken', $result['type']);
+        $this->assertEquals('obcn7m0x5544s_abc-123', $result['id']);
+    }
+
     public function test_it_rejects_invalid_host()
     {
         $url = 'https://zoom.us/j/123456789';

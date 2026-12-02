@@ -38,10 +38,16 @@ class LarkService
                 'https://open.larkoffice.com/open-apis',
             ];
 
-        return array_values(array_filter(array_map(
+        // Honor integration-specific Open API base URL if configured (e.g. open.larkoffice.com or open.feishu.cn)
+        $integrationBase = trim((string) ($this->integration->base_url ?? ''));
+        if ($integrationBase !== '' && str_contains($integrationBase, 'open-apis')) {
+            array_unshift($urls, $integrationBase);
+        }
+
+        return array_values(array_unique(array_filter(array_map(
             fn (string $url) => rtrim($url, '/'),
             $urls
-        )));
+        ))));
     }
 
     /**
@@ -78,12 +84,14 @@ class LarkService
 
             foreach ($this->openApiBaseUrls as $baseUrl) {
                 try {
-                    $response = Http::withHeaders([
-                        'Content-Type' => 'application/json; charset=utf-8',
-                    ])->post($baseUrl.'/auth/v3/tenant_access_token/internal', [
-                        'app_id' => $appId,
-                        'app_secret' => $appSecret,
-                    ]);
+                    $response = Http::timeout(30)
+                        ->connectTimeout(15)
+                        ->withHeaders([
+                            'Content-Type' => 'application/json; charset=utf-8',
+                        ])->post($baseUrl.'/auth/v3/tenant_access_token/internal', [
+                            'app_id' => $appId,
+                            'app_secret' => $appSecret,
+                        ]);
 
                     if (! $response->successful()) {
                         throw new Exception('Failed to get Lark access token: '.$response->body());
@@ -244,9 +252,11 @@ class LarkService
 
             $url = $this->baseUrl.'/'.ltrim($endpoint, '/');
 
-            $pending = Http::withHeaders([
-                'Authorization' => 'Bearer '.$this->accessToken,
-            ]);
+            $pending = Http::timeout(60)
+                ->connectTimeout(15)
+                ->withHeaders([
+                    'Authorization' => 'Bearer '.$this->accessToken,
+                ]);
 
             if (!empty($query)) {
                 $url .= (parse_url($url, PHP_URL_QUERY) ? '&' : '?') . http_build_query($query);
@@ -259,7 +269,14 @@ class LarkService
             }
 
             if (! $response->successful()) {
-                throw new Exception('Lark API text request error: '.$response->body());
+                $body = $response->body();
+                $decoded = json_decode($body, true);
+                if (is_array($decoded) && isset($decoded['code']) && (int) $decoded['code'] !== 0) {
+                    $code = (int) $decoded['code'];
+                    $msg = $decoded['msg'] ?? 'Unknown Lark API error';
+                    throw new Exception("Lark API error ({$code}): {$msg}", $code);
+                }
+                throw new Exception('Lark API text request error (HTTP ' . $response->status() . '): '.$body, $response->status());
             }
 
             return $response->body();
