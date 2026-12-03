@@ -25,6 +25,7 @@ import { Loader2, MapPin, Building2, X, Search, Sparkles, Zap } from 'lucide-rea
 import { Badge } from '@/components/ui/badge';
 import { CreateNewModal } from '@/components/ui/CreateNewModal';
 import { APIProvider, AdvancedMarker, Map } from '@vis.gl/react-google-maps';
+import { useGoogleMapsTheme } from '@/lib/maps-theme';
 import { useDebounce } from '@/hooks/useDebounce';
 import { useNumberFormat } from "@/lib/hooks/use-number-format";
 import { AiProfilingPanel, type ProfilingData } from "@/components/leads/AiProfilingPanel";
@@ -80,6 +81,7 @@ export function EditLeadModal({
 }) {
   const qc = useQueryClient();
   const toast = useToast();
+  const { colorScheme: mapColorScheme, styles: mapStyles } = useGoogleMapsTheme();
 
   const [companyForm, setCompanyForm] = useState({
     company_name: '', legal_name: '', brand: '', ownership_type: '', year_established: '',
@@ -759,7 +761,10 @@ export function EditLeadModal({
                   {mapsEnabled && mapsApiKey ? (
                     <APIProvider apiKey={mapsApiKey}>
                       <Map
+                        key={mapColorScheme}
                         mapId={process.env.NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID ?? "DEMO_MAP_ID"}
+                        colorScheme={mapColorScheme}
+                        styles={mapStyles}
                         center={locationCenter}
                         defaultCenter={locationCenter}
                         defaultZoom={companyForm.lat && companyForm.lng ? 15 : 11}

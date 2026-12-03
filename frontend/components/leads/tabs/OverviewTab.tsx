@@ -35,6 +35,7 @@ import { toDisplayList, toDisplayText } from '@/lib/utils';
 import { SalesCadenceStatusCard } from '@/components/leads/SalesCadenceStatusCard';
 import { NextBestActionPanel } from '@/components/leads/NextBestActionPanel';
 import { APIProvider, Map, AdvancedMarker } from '@vis.gl/react-google-maps';
+import { useGoogleMapsTheme } from '@/lib/maps-theme';
 import type { LeadOfficeLocation } from '@/types/api';
 
 export interface OverviewTabProps {
@@ -76,6 +77,7 @@ export function OverviewTab({
 }: OverviewTabProps) {
   const qc = useQueryClient();
   const toast = useToast();
+  const { colorScheme: mapColorScheme, styles: mapStyles } = useGoogleMapsTheme();
 
   const [showAddSiteModal, setShowAddSiteModal] = useState(false);
   const [deletingSite, setDeletingSite] = useState<LeadOfficeLocation | null>(null);
@@ -890,7 +892,10 @@ export function OverviewTab({
                   {mapCenter ? (
                     <APIProvider apiKey={mapsApiKey}>
                       <Map
+                        key={mapColorScheme}
                         mapId={process.env.NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID ?? "DEMO_MAP_ID"}
+                        colorScheme={mapColorScheme}
+                        styles={mapStyles}
                         center={mapCenter}
                         defaultCenter={mapCenter}
                         defaultZoom={15}

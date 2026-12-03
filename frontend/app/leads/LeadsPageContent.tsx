@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import { APIProvider, AdvancedMarker, Map } from "@vis.gl/react-google-maps";
+import { useGoogleMapsTheme } from "@/lib/maps-theme";
 import {
   Building2,
   CheckCircle2,
@@ -644,6 +645,7 @@ export function LeadsPageContent({ initialIndustryId }: { initialIndustryId?: st
   const router = useRouter();
   const pathname = usePathname();
   const toast = useToast();
+  const { colorScheme: mapColorScheme, styles: mapStyles } = useGoogleMapsTheme();
   const { setting: numberFormatSetting, formatNumber, formatCurrency, normalizeAmountInput, formatAmountInput } = useNumberFormat();
   const [createNewModalConfig, setCreateNewModalConfig] = useState<{
     isOpen: boolean;
@@ -1417,7 +1419,10 @@ export function LeadsPageContent({ initialIndustryId }: { initialIndustryId?: st
         {mapsEnabled && mapsApiKey ? (
           <APIProvider apiKey={mapsApiKey}>
             <Map
+              key={mapColorScheme}
               mapId={process.env.NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID ?? "DEMO_MAP_ID"}
+              colorScheme={mapColorScheme}
+              styles={mapStyles}
               center={locationCenter}
               defaultCenter={locationCenter}
               defaultZoom={formState.lat && formState.lng ? 15 : 11}

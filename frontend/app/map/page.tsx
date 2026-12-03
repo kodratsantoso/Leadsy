@@ -621,6 +621,7 @@ export default function MapPage() {
           {isMapsEnabled && apiKey ? (
             <APIProvider apiKey={apiKey}>
               <Map
+                key={colorScheme}
                 mapId={process.env.NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID ?? "DEMO_MAP_ID"}
                 colorScheme={colorScheme}
                 styles={mapStyles}

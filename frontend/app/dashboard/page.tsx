@@ -1688,6 +1688,7 @@ export default function DashboardPage() {
                     {mapsEnabled && mapsApiKey ? (
                       <APIProvider apiKey={mapsApiKey}>
                         <Map
+                          key={mapColorScheme}
                           mapId={process.env.NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID ?? "DEMO_MAP_ID"}
                           colorScheme={mapColorScheme}
                           styles={mapStyles}

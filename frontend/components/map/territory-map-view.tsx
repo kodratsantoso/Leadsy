@@ -47,6 +47,7 @@ function MapPane({
 
   return (
     <Map
+      key={colorScheme}
       className="h-full w-full"
       colorScheme={colorScheme}
       styles={styles}
