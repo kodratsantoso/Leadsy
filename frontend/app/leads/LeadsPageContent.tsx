@@ -3430,8 +3430,14 @@ export function LeadsPageContent({ initialIndustryId }: { initialIndustryId?: st
         filteredCount={data?.total ?? leads.length}
         totalCount={schedulerHeartbeat?.total_leads_count ?? 1073}
         activeFilterParams={Object.fromEntries(buildLeadFilterParams().entries())}
-        onSuccess={(msg) => setFeedback(msg)}
-        onError={(msg) => setFeedback(msg)}
+        onSuccess={(msg) => {
+          setFeedback(msg);
+          toast.success(msg);
+        }}
+        onError={(msg) => {
+          setFeedback(msg);
+          toast.error(msg);
+        }}
       />
 
     </div>

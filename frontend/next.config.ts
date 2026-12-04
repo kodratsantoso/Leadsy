@@ -5,6 +5,9 @@ const internalBackendUrl =
 
 const nextConfig: NextConfig = {
   reactStrictMode: false,
+  experimental: {
+    proxyTimeout: 120_000,
+  },
   async rewrites() {
     return [
       {

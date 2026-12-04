@@ -13,11 +13,106 @@ import {
   Loader2,
   Layers,
   FileText,
+  AlertCircle,
 } from "lucide-react";
 import { Modal } from "@/components/ui/modal";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { apiFetch } from "@/lib/apiFetch";
+
+const EXCEL_MAX_CELL_LENGTH = 32000;
+
+/**
+ * Strip illegal XML control characters, flatten accidental objects/arrays,
+ * and clamp strings below Excel's hard 32,767-char cell limit so SheetJS
+ * never throws during XLSX workbook generation.
+ */
+function sanitizeCellForXlsx(value: unknown): string | number | boolean {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : 0;
+  }
+  if (typeof value === "boolean") {
+    return value;
+  }
+
+  let str: string;
+  if (typeof value === "string") {
+    str = value;
+  } else if (Array.isArray(value)) {
+    str = value
+      .map((item) =>
+        typeof item === "string" || typeof item === "number" || typeof item === "boolean"
+          ? String(item)
+          : JSON.stringify(item)
+      )
+      .filter(Boolean)
+      .join("; ");
+  } else {
+    try {
+      str = JSON.stringify(value);
+    } catch {
+      str = String(value);
+    }
+  }
+
+  // Remove control characters invalid in OpenXML
+  str = str.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+
+  if (str.length > EXCEL_MAX_CELL_LENGTH) {
+    return `${str.slice(0, EXCEL_MAX_CELL_LENGTH - 16)} ... [truncated]`;
+  }
+
+  return str;
+}
+
+function sanitizeRowsForXlsx(rows: Record<string, unknown>[]): Record<string, string | number | boolean>[] {
+  return rows.map((row) => {
+    const clean: Record<string, string | number | boolean> = {};
+    for (const [key, val] of Object.entries(row)) {
+      clean[key] = sanitizeCellForXlsx(val);
+    }
+    return clean;
+  });
+}
+
+async function extractExportErrorMessage(response: Response, fallback: string): Promise<string> {
+  if (response.status === 403) {
+    return "Anda tidak memiliki izin (leads.export) untuk mengekspor data leads. Hubungi Administrator untuk mengaktifkan akses export.";
+  }
+  if (response.status === 504) {
+    return "Permintaan export melebihi batas waktu server. Coba kurangi jumlah sheet yang dipilih atau gunakan format CSV Flat.";
+  }
+
+  try {
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+      const errJson = await response.json();
+      const msg = errJson?.error?.message || errJson?.message;
+      const hint = errJson?.error?.hint;
+      const ref = errJson?.error?.reference;
+      if (msg) {
+        return [msg, hint, ref ? `(Kode: ${ref})` : null].filter(Boolean).join(" ");
+      }
+    }
+  } catch {
+    // ignore non-JSON body parse failures
+  }
+
+  return `${fallback} (HTTP ${response.status})`;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
 
 interface ExportLeadsModalProps {
   open: boolean;
@@ -46,64 +141,74 @@ export function ExportLeadsModal({
   const [includeActivities, setIncludeActivities] = React.useState(true);
   const [isExporting, setIsExporting] = React.useState(false);
   const [exportProgressText, setExportProgressText] = React.useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (open) {
+      setErrorMessage(null);
+    }
+  }, [open]);
+
+  const selectedSheets = React.useMemo(() => {
+    const list: string[] = [];
+    if (includeLeads) list.push("leads");
+    if (includeAi) list.push("ai");
+    if (includeContacts) list.push("contacts");
+    if (includeActivities) list.push("activities");
+    return list;
+  }, [includeLeads, includeAi, includeContacts, includeActivities]);
+
+  const noSheetsSelected = format === "xlsx" && selectedSheets.length === 0;
 
   const handleExport = async () => {
+    if (noSheetsSelected) {
+      setErrorMessage("Pilih minimal satu sheet Excel untuk diexport.");
+      return;
+    }
+
     setIsExporting(true);
+    setErrorMessage(null);
     setExportProgressText("Menghubungi server...");
 
     try {
+      const params = new URLSearchParams();
+      if (scope === "filtered") {
+        Object.entries(activeFilterParams).forEach(([k, v]) => {
+          if (v !== undefined && v !== null && v !== "") {
+            params.set(k, String(v));
+          }
+        });
+        params.set("scope", "filtered");
+      } else {
+        params.set("scope", "all");
+      }
+
       if (format === "csv") {
         setExportProgressText("Menyiapkan berkas CSV...");
-        const params = new URLSearchParams();
-        if (scope === "filtered") {
-          Object.entries(activeFilterParams).forEach(([k, v]) => {
-            if (v !== undefined && v !== null && v !== "") {
-              params.set(k, String(v));
-            }
-          });
-          params.set("scope", "filtered");
-        } else {
-          params.set("scope", "all");
-        }
         params.set("format", "csv");
 
-        const response = await apiFetch(`/leads/export?${params.toString()}`);
+        const response = await apiFetch(`/leads/export?${params.toString()}`, {
+          headers: { Accept: "text/csv, application/json" },
+        });
         if (!response.ok) {
-          throw new Error("Gagal mengunduh file CSV dari server.");
+          throw new Error(await extractExportErrorMessage(response, "Gagal mengunduh file CSV dari server."));
         }
         const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
         const timestamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-        link.download = `leadsy_export_${scope}_${timestamp}.csv`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, `leadsy_export_${scope}_${timestamp}.csv`);
       } else {
         // Multi-Sheet Excel via XLSX
-        setExportProgressText("Mengambil seluruh dataset relasi (Leads, AI, Contacts, Activities)...");
-        const params = new URLSearchParams();
-        if (scope === "filtered") {
-          Object.entries(activeFilterParams).forEach(([k, v]) => {
-            if (v !== undefined && v !== null && v !== "") {
-              params.set(k, String(v));
-            }
-          });
-          params.set("scope", "filtered");
-        } else {
-          params.set("scope", "all");
-        }
+        setExportProgressText("Mengambil dataset dari server...");
         params.set("format", "json");
+        params.set("sheets", selectedSheets.join(","));
 
         const response = await apiFetch(`/leads/export?${params.toString()}`);
         if (!response.ok) {
-          throw new Error("Gagal memuat dataset export dari server.");
+          throw new Error(await extractExportErrorMessage(response, "Gagal memuat dataset export dari server."));
         }
         const json = await response.json();
         if (!json.success || !json.data) {
-          throw new Error(json.message || "Struktur data export tidak valid.");
+          throw new Error(json?.error?.message || json.message || "Struktur data export tidak valid.");
         }
 
         setExportProgressText("Merangkai Multi-Sheet Excel di browser...");
@@ -111,44 +216,50 @@ export function ExportLeadsModal({
         const workbook = XLSX.utils.book_new();
 
         // 1. Leads Master
-        if (includeLeads && json.data.leads && json.data.leads.length > 0) {
-          const leadsSheet = XLSX.utils.json_to_sheet(json.data.leads);
+        if (includeLeads && Array.isArray(json.data.leads) && json.data.leads.length > 0) {
+          const leadsSheet = XLSX.utils.json_to_sheet(sanitizeRowsForXlsx(json.data.leads));
           XLSX.utils.book_append_sheet(workbook, leadsSheet, "Master Leads");
         }
 
         // 2. AI Intelligence & Scoring
-        if (includeAi && json.data.ai_intelligence && json.data.ai_intelligence.length > 0) {
-          const aiSheet = XLSX.utils.json_to_sheet(json.data.ai_intelligence);
+        if (includeAi && Array.isArray(json.data.ai_intelligence) && json.data.ai_intelligence.length > 0) {
+          const aiSheet = XLSX.utils.json_to_sheet(sanitizeRowsForXlsx(json.data.ai_intelligence));
           XLSX.utils.book_append_sheet(workbook, aiSheet, "AI Intelligence");
         }
 
         // 3. Contact Persons
-        if (includeContacts && json.data.contacts && json.data.contacts.length > 0) {
-          const contactsSheet = XLSX.utils.json_to_sheet(json.data.contacts);
+        if (includeContacts && Array.isArray(json.data.contacts) && json.data.contacts.length > 0) {
+          const contactsSheet = XLSX.utils.json_to_sheet(sanitizeRowsForXlsx(json.data.contacts));
           XLSX.utils.book_append_sheet(workbook, contactsSheet, "Contact Persons");
         }
 
         // 4. Activities & Interaksi
-        if (includeActivities && json.data.activities && json.data.activities.length > 0) {
-          const activitiesSheet = XLSX.utils.json_to_sheet(json.data.activities);
+        if (includeActivities && Array.isArray(json.data.activities) && json.data.activities.length > 0) {
+          const activitiesSheet = XLSX.utils.json_to_sheet(sanitizeRowsForXlsx(json.data.activities));
           XLSX.utils.book_append_sheet(workbook, activitiesSheet, "Aktivitas & Notulen");
         }
 
         // Ensure at least one sheet exists
         if (workbook.SheetNames.length === 0) {
-          const emptySheet = XLSX.utils.json_to_sheet([{ Info: "Tidak ada data yang dipilih untuk diexport" }]);
+          const emptySheet = XLSX.utils.json_to_sheet([{ Info: "Tidak ada data yang cocok untuk diexport" }]);
           XLSX.utils.book_append_sheet(workbook, emptySheet, "Info");
         }
 
         const timestamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
         const filename = `Leadsy_Export_${scope === "all" ? "All_Leads" : "Filtered"}_${timestamp}.xlsx`;
-        XLSX.writeFile(workbook, filename);
+        const arrayBuffer = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
+        const xlsxBlob = new Blob([arrayBuffer], {
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        });
+        triggerBlobDownload(xlsxBlob, filename);
       }
 
       onSuccess?.(`Ekspor data ${scope === "all" ? "Semua Leads" : "Leads Terfilter"} berhasil diunduh.`);
       onOpenChange(false);
     } catch (err: any) {
-      onError?.(err?.message || "Terjadi kesalahan saat mengekspor data.");
+      const msg = err?.message || "Terjadi kesalahan saat mengekspor data.";
+      setErrorMessage(msg);
+      onError?.(msg);
     } finally {
       setIsExporting(false);
       setExportProgressText(null);
@@ -189,7 +300,7 @@ export function ExportLeadsModal({
             <Button
               type="button"
               onClick={handleExport}
-              disabled={isExporting}
+              disabled={isExporting || noSheetsSelected}
               className="bg-indigo-600 hover:bg-indigo-700 text-white gap-2 shadow-sm"
             >
               {isExporting ? (
@@ -209,6 +320,19 @@ export function ExportLeadsModal({
       }
     >
       <div className="space-y-6 py-1">
+        {errorMessage && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-3 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-semibold">Export gagal diproses</div>
+              <div className="leading-relaxed">{errorMessage}</div>
+            </div>
+          </div>
+        )}
+
         {/* SECTION 1: SCOPE SELECTION */}
         <div>
           <label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground block mb-2.5">

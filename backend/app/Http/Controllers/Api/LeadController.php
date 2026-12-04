@@ -38,6 +38,7 @@ use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -1002,44 +1003,238 @@ class LeadController extends Controller
     /** GET /api/leads/export — CSV or Full JSON Dataset for Multi-Sheet Excel */
     public function export(Request $request): StreamedResponse|JsonResponse
     {
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(180);
+        }
+
         $scope = $request->get('scope', 'filtered');
-        $format = $request->get('format', 'csv');
+        $format = strtolower((string) $request->get('format', 'csv'));
+
+        $requestedSheets = $this->parseExportSheets($request);
 
         $query = Lead::visibleTo($request->user());
-
-        if ($format === 'json') {
-            $query->with([
-                'industry', 'subIndustry', 'businessCategory', 'funnelStage', 'product',
-                'owner', 'presalesOwner', 'amOwner', 'csmOwner', 'sources.channelType',
-                'contacts', 'scores', 'qualifications', 'productMatches.product',
-                'aiAnalyses', 'bantcQuestionGuide', 'activities'
-            ]);
-        } else {
-            $query->with([
-                'industry', 'subIndustry', 'businessCategory', 'funnelStage', 'product',
-                'owner', 'presalesOwner', 'amOwner', 'csmOwner', 'sources.channelType',
-                'contacts', 'aiAnalyses', 'productMatches.product'
-            ]);
-        }
 
         // Apply filters only if scope is not 'all'
         if ($scope !== 'all' && ! $request->boolean('all')) {
             $this->applyLeadFilters($query, $request);
         }
 
-        $leads = $query->orderBy('lead_score', 'desc')->get();
-
-        AuditService::log('export', 'leads', null, null, [
-            'count' => $leads->count(),
-            'scope' => $scope,
-            'format' => $format,
-        ]);
+        // Portable NULLS-LAST descending lead_score order (PostgreSQL + SQLite safe)
+        $query->orderByRaw('CASE WHEN lead_score IS NULL THEN 1 ELSE 0 END ASC, lead_score DESC, id DESC');
 
         if ($format === 'json') {
-            return $this->exportJsonDataset($leads, $scope);
+            return $this->exportJsonDataset($query, $scope, $requestedSheets);
         }
 
-        return $this->exportCsvStream($leads);
+        return $this->exportCsvStream($query, $scope);
+    }
+
+    /**
+     * Parse optional `sheets` query parameter (comma-separated: leads,ai,contacts,activities).
+     * Defaults to all four sheets for backward compatibility.
+     *
+     * @return array<string, bool>
+     */
+    private function parseExportSheets(Request $request): array
+    {
+        $raw = $request->get('sheets');
+        if (empty($raw)) {
+            return [
+                'leads' => true,
+                'ai' => true,
+                'contacts' => true,
+                'activities' => true,
+            ];
+        }
+
+        $parts = is_array($raw)
+            ? $raw
+            : array_filter(array_map(fn ($v) => strtolower(trim((string) $v)), explode(',', (string) $raw)));
+
+        $set = array_flip($parts);
+
+        return [
+            'leads' => isset($set['leads']),
+            'ai' => isset($set['ai']) || isset($set['ai_intelligence']),
+            'contacts' => isset($set['contacts']),
+            'activities' => isset($set['activities']),
+        ];
+    }
+
+    /**
+     * Safely coerce any value (including JSONB arrays/objects) into an Excel-safe
+     * scalar string: strips illegal OpenXML control chars and clamps length below
+     * Excel's hard 32,767-character cell limit.
+     */
+    private function formatExportText(mixed $value, string $fallback = '-', int $maxLength = 32000): string
+    {
+        if ($value === null || $value === '' || $value === []) {
+            return $fallback;
+        }
+
+        if (is_bool($value)) {
+            return $value ? 'Ya' : 'Tidak';
+        }
+
+        if (is_int($value) || is_float($value)) {
+            return (string) $value;
+        }
+
+        if (is_array($value)) {
+            $text = $this->flattenExportArray($value);
+        } elseif (is_object($value)) {
+            if (method_exists($value, '__toString')) {
+                $text = (string) $value;
+            } else {
+                $text = $this->flattenExportArray((array) $value);
+            }
+        } else {
+            $text = (string) $value;
+        }
+
+        // Remove ASCII control chars forbidden in OpenXML (keep \t, \n, \r)
+        $text = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text) ?? $text;
+        $text = trim($text);
+
+        if ($text === '') {
+            return $fallback;
+        }
+
+        if (mb_strlen($text, 'UTF-8') > $maxLength) {
+            $text = mb_substr($text, 0, $maxLength - 16, 'UTF-8').' ... [truncated]';
+        }
+
+        return $text;
+    }
+
+    /**
+     * Flatten nested arrays/JSONB structures (e.g. meeting summaries, AI profile arrays)
+     * into readable single-cell text instead of raw JSON objects that break SheetJS.
+     */
+    private function flattenExportArray(array $data): string
+    {
+        if ($data === []) {
+            return '';
+        }
+
+        // Structured meeting summary objects commonly carry executive_summary / summary / key_points
+        $summaryKeys = ['executive_summary', 'summary', 'overview', 'highlights', 'key_points', 'key_takeaways', 'action_items', 'next_steps'];
+        $hasSummaryShape = false;
+        foreach ($summaryKeys as $key) {
+            if (array_key_exists($key, $data)) {
+                $hasSummaryShape = true;
+                break;
+            }
+        }
+
+        if ($hasSummaryShape) {
+            $segments = [];
+            foreach ($summaryKeys as $key) {
+                if (empty($data[$key])) {
+                    continue;
+                }
+                $label = ucwords(str_replace('_', ' ', $key));
+                $val = $data[$key];
+                if (is_array($val)) {
+                    $flatItems = [];
+                    foreach ($val as $item) {
+                        if (is_scalar($item)) {
+                            $flatItems[] = trim((string) $item);
+                        } elseif (is_array($item)) {
+                            $flatItems[] = trim((string) ($item['text'] ?? $item['task'] ?? $item['title'] ?? $item['summary'] ?? json_encode($item, JSON_UNESCAPED_UNICODE)));
+                        }
+                    }
+                    $flatItems = array_values(array_filter($flatItems, fn ($s) => $s !== ''));
+                    if (! empty($flatItems)) {
+                        $segments[] = "{$label}: ".implode('; ', $flatItems);
+                    }
+                } elseif (is_scalar($val)) {
+                    $segments[] = "{$label}: ".trim((string) $val);
+                }
+            }
+
+            if (! empty($segments)) {
+                return implode(' | ', $segments);
+            }
+        }
+
+        // List of scalars -> join cleanly
+        if (array_is_list($data)) {
+            $items = [];
+            foreach ($data as $item) {
+                if (is_scalar($item)) {
+                    $items[] = trim((string) $item);
+                } elseif (is_array($item)) {
+                    $candidate = $item['question'] ?? $item['text'] ?? $item['name'] ?? $item['title'] ?? $item['summary'] ?? null;
+                    $items[] = is_scalar($candidate)
+                        ? trim((string) $candidate)
+                        : (json_encode($item, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '');
+                }
+            }
+
+            return implode('; ', array_values(array_filter($items, fn ($s) => $s !== '')));
+        }
+
+        // Associative array -> key: value pairs
+        $pairs = [];
+        foreach ($data as $k => $v) {
+            if ($v === null || $v === '' || $v === []) {
+                continue;
+            }
+            $formatted = is_array($v)
+                ? $this->flattenExportArray($v)
+                : (is_bool($v) ? ($v ? 'Ya' : 'Tidak') : trim((string) $v));
+            if ($formatted !== '') {
+                $pairs[] = ucwords(str_replace('_', ' ', (string) $k)).': '.$formatted;
+            }
+        }
+
+        return implode(' | ', $pairs);
+    }
+
+    /**
+     * Extract up to 3 readable BANTC discovery questions regardless of whether
+     * `lead_bantc_question_guides.questions` is stored as a list or grouped by category.
+     *
+     * @return array{0: string, 1: string, 2: string}
+     */
+    private function extractBantcQuestionsForExport(mixed $rawQuestions): array
+    {
+        if (is_string($rawQuestions)) {
+            $rawQuestions = json_decode($rawQuestions, true) ?: [];
+        }
+
+        if (! is_array($rawQuestions) || empty($rawQuestions)) {
+            return ['-', '-', '-'];
+        }
+
+        $extracted = [];
+        $walker = function (array $items) use (&$extracted, &$walker): void {
+            foreach ($items as $item) {
+                if (count($extracted) >= 3) {
+                    return;
+                }
+                if (is_string($item) && trim($item) !== '') {
+                    $extracted[] = trim($item);
+                } elseif (is_array($item)) {
+                    if (isset($item['question']) && is_string($item['question']) && trim($item['question']) !== '') {
+                        $extracted[] = trim($item['question']);
+                    } elseif (isset($item['text']) && is_string($item['text']) && trim($item['text']) !== '') {
+                        $extracted[] = trim($item['text']);
+                    } else {
+                        $walker($item);
+                    }
+                }
+            }
+        };
+
+        $walker($rawQuestions);
+
+        return [
+            $this->formatExportText($extracted[0] ?? null),
+            $this->formatExportText($extracted[1] ?? null),
+            $this->formatExportText($extracted[2] ?? null),
+        ];
     }
 
     /**
@@ -1048,129 +1243,267 @@ class LeadController extends Controller
      * Sheet 2: AI Intelligence & Scoring
      * Sheet 3: Contact Persons
      * Sheet 4: Activity & Interaction History
+     *
+     * Uses selective column projection, only loads relations required by the requested sheets,
+     * and processes leads in chunks so 1,000+ lead exports stay fast and well within PHP memory limits.
      */
-    private function exportJsonDataset($leads, string $scope): JsonResponse
+    private function exportJsonDataset($query, string $scope, array $requestedSheets): JsonResponse
     {
+        $includeLeads = (bool) ($requestedSheets['leads'] ?? true);
+        $includeAi = (bool) ($requestedSheets['ai'] ?? true);
+        $includeContacts = (bool) ($requestedSheets['contacts'] ?? true);
+        $includeActivities = (bool) ($requestedSheets['activities'] ?? true);
+
+        // Select only columns actually required for the requested sheets (omits unused heavy JSONB blobs)
+        $columns = ['id', 'company_name', 'lead_score'];
+        if ($includeLeads) {
+            $columns = array_merge($columns, [
+                'brand', 'industry_id', 'sub_industry_id', 'business_category_id',
+                'address', 'website', 'phone', 'email', 'qualification_status',
+                'funnel_stage_id', 'product_id', 'owner_id', 'presales_owner_id',
+                'am_owner_id', 'csm_owner_id', 'estimated_closing_amount',
+                'realized_closing_amount', 'duplicate_status', 'created_at',
+            ]);
+        }
+        if ($includeAi) {
+            $columns = array_merge($columns, [
+                'qualification_status', 'product_id', 'budget', 'authority', 'needs',
+                'timeline', 'competitor', 'company_size_estimate', 'ai_profile_json',
+                'ai_explanation', 'ai_processing_status',
+            ]);
+        }
+        if ($includeActivities) {
+            $columns = array_merge($columns, [
+                'general_meeting_summary', 'discovery_meeting_summary', 'demo_meeting_summary',
+            ]);
+        }
+
+        $query->select(array_values(array_unique($columns)));
+
+        $relations = [];
+        if ($includeLeads) {
+            $relations = array_merge($relations, [
+                'industry:id,name',
+                'subIndustry:id,name',
+                'businessCategory:id,name',
+                'funnelStage:id,name',
+                'product:id,name',
+                'owner:id,name,email',
+                'presalesOwner:id,name',
+                'amOwner:id,name',
+                'csmOwner:id,name',
+                'sources:id,lead_id,source_type,channel_type_id',
+                'sources.channelType:id,name',
+            ]);
+            if (! $includeContacts) {
+                $query->withCount('contacts');
+            }
+        }
+        if ($includeAi) {
+            $relations['product'] = fn ($q) => $q->select('id', 'name');
+            $relations['productMatches'] = fn ($q) => $q->select(
+                'id', 'lead_id', 'product_id', 'match_score', 'match_level', 'match_reason', 'recommended_approach'
+            );
+            $relations['productMatches.product'] = fn ($q) => $q->select('id', 'name');
+            $relations['aiAnalyses'] = fn ($q) => $q->select(
+                'id', 'lead_id', 'company_summary', 'potential_use_case', 'suggested_approach', 'risk_insight', 'urgency_level'
+            );
+            $relations['bantcQuestionGuide'] = fn ($q) => $q->select('id', 'lead_id', 'questions');
+        }
+        if ($includeContacts) {
+            $relations['contacts'] = fn ($q) => $q->select(
+                'id', 'lead_id', 'name', 'title', 'department', 'seniority_level',
+                'email', 'phone', 'is_primary', 'email_verified', 'linkedin_url',
+                'confidence_score', 'do_not_contact', 'created_at'
+            );
+        }
+        if ($includeActivities) {
+            $relations['activities'] = fn ($q) => $q->select(
+                'id', 'lead_id', 'activity_type', 'description', 'outcome',
+                'activity_date', 'next_follow_up_date', 'user_id', 'created_at'
+            )->orderByDesc('activity_date')->orderByDesc('id');
+            $relations['activities.user'] = fn ($q) => $q->select('id', 'name');
+        }
+
+        if (! empty($relations)) {
+            $query->with($relations);
+        }
+
         $sheetLeads = [];
         $sheetAi = [];
         $sheetContacts = [];
         $sheetActivities = [];
+        $totalLeads = 0;
 
-        foreach ($leads as $lead) {
-            $primarySource = $lead->sources->first();
-            $topMatch = $lead->productMatches->sortByDesc('match_score')->first();
-            $aiAnalysis = $lead->aiAnalyses->last();
-            $aiProfile = is_array($lead->ai_profile_json) ? $lead->ai_profile_json : (json_decode($lead->ai_profile_json ?? '[]', true) ?: []);
-            
-            $bantcQuestions = $lead->bantcQuestionGuide?->questions ?? [];
-            if (is_string($bantcQuestions)) {
-                $bantcQuestions = json_decode($bantcQuestions, true) ?: [];
+        $query->chunk(200, function ($leads) use (
+            $includeLeads,
+            $includeAi,
+            $includeContacts,
+            $includeActivities,
+            &$sheetLeads,
+            &$sheetAi,
+            &$sheetContacts,
+            &$sheetActivities,
+            &$totalLeads
+        ) {
+            foreach ($leads as $lead) {
+                $totalLeads++;
+
+                if ($includeLeads) {
+                    $primarySource = $lead->sources->first();
+                    $contactsCount = $includeContacts
+                        ? $lead->contacts->count()
+                        : (int) ($lead->contacts_count ?? 0);
+
+                    // 1. Master Leads Sheet
+                    $sheetLeads[] = [
+                        'Lead ID' => $lead->id,
+                        'Nama Perusahaan' => $this->formatExportText($lead->company_name),
+                        'Brand / Merek' => $this->formatExportText($lead->brand),
+                        'Industri' => $this->formatExportText($lead->industry?->name, 'Unassigned'),
+                        'Sub Industri' => $this->formatExportText($lead->subIndustry?->name),
+                        'Kategori Bisnis' => $this->formatExportText($lead->businessCategory?->name),
+                        'Lokasi / Wilayah' => $this->formatExportText($this->extractLocationForExport($lead->address)),
+                        'Alamat Lengkap' => $this->formatExportText($lead->address),
+                        'Website' => $this->formatExportText($lead->website),
+                        'Telepon Kantor' => $this->formatExportText($lead->phone),
+                        'Email Kantor' => $this->formatExportText($lead->email),
+                        'Skor Lead (0-100)' => $lead->lead_score ?? 0,
+                        'Grade' => self::gradeForScoreExport($lead->lead_score) ?? '-',
+                        'Status Kualifikasi' => $this->formatExportText($lead->qualification_status, 'unassessed'),
+                        'Funnel Stage' => $this->formatExportText($lead->funnelStage?->name, 'Discovery'),
+                        'Produk Tertarik' => $this->formatExportText($lead->product?->name, 'General'),
+                        'Sales Owner' => $this->formatExportText($lead->owner?->name, 'Unassigned'),
+                        'Sales Owner Email' => $this->formatExportText($lead->owner?->email),
+                        'Presales Owner' => $this->formatExportText($lead->presalesOwner?->name),
+                        'Account Manager (AM)' => $this->formatExportText($lead->amOwner?->name),
+                        'CSM Owner' => $this->formatExportText($lead->csmOwner?->name),
+                        'Estimasi Closing (IDR)' => $lead->estimated_closing_amount ? (float) $lead->estimated_closing_amount : 0,
+                        'Realisasi Closing (IDR)' => $lead->realized_closing_amount ? (float) $lead->realized_closing_amount : 0,
+                        'Sumber Prospek' => $this->formatExportText($primarySource?->source_type),
+                        'Kanal Sumber' => $this->formatExportText($primarySource?->channelType?->name),
+                        'Status Duplikasi' => $this->formatExportText($lead->duplicate_status, 'clean'),
+                        'Jumlah Kontak Terdaftar' => $contactsCount,
+                        'Tanggal Dibuat' => $lead->created_at?->format('Y-m-d H:i:s') ?: '-',
+                    ];
+                }
+
+                if ($includeAi) {
+                    $topMatch = $lead->productMatches->sortByDesc('match_score')->first();
+                    $aiAnalysis = $lead->aiAnalyses->last();
+                    $aiProfile = is_array($lead->ai_profile_json)
+                        ? $lead->ai_profile_json
+                        : (json_decode((string) ($lead->ai_profile_json ?? '[]'), true) ?: []);
+
+                    [$q1, $q2, $q3] = $this->extractBantcQuestionsForExport($lead->bantcQuestionGuide?->questions);
+
+                    // 2. AI Intelligence Sheet
+                    $sheetAi[] = [
+                        'Lead ID' => $lead->id,
+                        'Nama Perusahaan' => $this->formatExportText($lead->company_name),
+                        'Lead Score' => $lead->lead_score ?? 0,
+                        'Grade' => self::gradeForScoreExport($lead->lead_score) ?? '-',
+                        'Status Kualifikasi' => $this->formatExportText($lead->qualification_status, 'unassessed'),
+                        'BANT - Anggaran (Budget)' => $this->formatExportText($lead->budget),
+                        'BANT - Otoritas (Authority)' => $this->formatExportText($lead->authority),
+                        'BANT - Kebutuhan (Needs)' => $this->formatExportText($lead->needs),
+                        'BANT - Timeline' => $this->formatExportText($lead->timeline),
+                        'Kompetitor Disebut' => $this->formatExportText($lead->competitor),
+                        'AI Profiling - Model Bisnis' => $this->formatExportText($aiProfile['business_model'] ?? $aiAnalysis?->company_summary),
+                        'AI Profiling - Target Pasar' => $this->formatExportText($aiProfile['target_market'] ?? $aiAnalysis?->potential_use_case),
+                        'AI Profiling - Skala Karyawan' => $this->formatExportText($lead->company_size_estimate ?: ($aiProfile['company_size'] ?? null)),
+                        'Produk Fit (Top Match)' => $this->formatExportText($topMatch?->product?->name ?: $lead->product?->name),
+                        'Skor Fit Produk (%)' => $topMatch?->match_score ? "{$topMatch->match_score}%" : '-',
+                        'Level Kecocokan' => $this->formatExportText($topMatch?->match_level),
+                        'Alasan Kecocokan Produk' => $this->formatExportText($topMatch?->match_reason),
+                        'AI Rekomendasi Pendekatan' => $this->formatExportText($aiAnalysis?->suggested_approach ?: $topMatch?->recommended_approach),
+                        'AI Risiko Insight' => $this->formatExportText($aiAnalysis?->risk_insight),
+                        'AI Urgensi' => $this->formatExportText($aiAnalysis?->urgency_level),
+                        'AI Question Guide 1' => $q1,
+                        'AI Question Guide 2' => $q2,
+                        'AI Question Guide 3' => $q3,
+                        'AI Penjelasan Kualifikasi' => $this->formatExportText($lead->ai_explanation),
+                        'AI Processing Status' => $this->formatExportText($lead->ai_processing_status, 'ready'),
+                    ];
+                }
+
+                if ($includeContacts) {
+                    // 3. Contacts Sheet
+                    foreach ($lead->contacts as $contact) {
+                        $sheetContacts[] = [
+                            'Lead ID' => $lead->id,
+                            'Nama Perusahaan' => $this->formatExportText($lead->company_name),
+                            'Nama Lengkap PIC' => $this->formatExportText($contact->name),
+                            'Jabatan / Title' => $this->formatExportText($contact->title),
+                            'Departemen' => $this->formatExportText($contact->department),
+                            'Seniority Level' => $this->formatExportText($contact->seniority_level),
+                            'Email' => $this->formatExportText($contact->email),
+                            'No. Telepon / WhatsApp' => $this->formatExportText($contact->phone),
+                            'Primary Contact' => $contact->is_primary ? 'Ya' : 'Tidak',
+                            'Email Verified' => $contact->email_verified ? 'Verified' : 'Unverified',
+                            'LinkedIn URL' => $this->formatExportText($contact->linkedin_url),
+                            'Confidence Score' => $contact->confidence_score ? "{$contact->confidence_score}%" : '-',
+                            'Do Not Contact' => $contact->do_not_contact ? 'Ya' : 'Tidak',
+                            'Tanggal Didaftarkan' => $contact->created_at?->format('Y-m-d H:i:s') ?: '-',
+                        ];
+                    }
+                }
+
+                if ($includeActivities) {
+                    $rawMeetingSummary = $lead->general_meeting_summary
+                        ?: ($lead->discovery_meeting_summary ?: $lead->demo_meeting_summary);
+                    $formattedMeetingSummary = $this->formatExportText($rawMeetingSummary, '-', 8000);
+
+                    // 4. Activities Sheet (uses real lead_activities columns: activity_type, description, outcome, user)
+                    if ($lead->activities->isNotEmpty()) {
+                        foreach ($lead->activities as $idx => $activity) {
+                            $activityType = $activity->activity_type ?: 'Activity';
+                            $sheetActivities[] = [
+                                'Lead ID' => $lead->id,
+                                'Nama Perusahaan' => $this->formatExportText($lead->company_name),
+                                'Tipe Aktivitas' => ucfirst((string) $activityType),
+                                'Hasil / Outcome' => $this->formatExportText($activity->outcome),
+                                'PIC / Input Oleh' => $this->formatExportText($activity->user?->name),
+                                'Tanggal Aktivitas' => $activity->activity_date?->format('Y-m-d H:i') ?: ($activity->created_at?->format('Y-m-d') ?: '-'),
+                                'Tindak Lanjut Berikutnya' => $activity->next_follow_up_date?->format('Y-m-d') ?: '-',
+                                'Catatan Notulen' => $this->formatExportText($activity->description, '-', 16000),
+                                // Only attach the lead-level AI meeting summary on the latest activity row to prevent JSON payload bloat
+                                'Rangkuman Rapat AI' => $idx === 0 ? $formattedMeetingSummary : '-',
+                                'Waktu Input' => $activity->created_at?->format('Y-m-d H:i:s') ?: '-',
+                            ];
+                        }
+                    } elseif ($formattedMeetingSummary !== '-') {
+                        $sheetActivities[] = [
+                            'Lead ID' => $lead->id,
+                            'Nama Perusahaan' => $this->formatExportText($lead->company_name),
+                            'Tipe Aktivitas' => 'AI Meeting Summary',
+                            'Hasil / Outcome' => '-',
+                            'PIC / Input Oleh' => 'AI Engine',
+                            'Tanggal Aktivitas' => '-',
+                            'Tindak Lanjut Berikutnya' => '-',
+                            'Catatan Notulen' => '-',
+                            'Rangkuman Rapat AI' => $formattedMeetingSummary,
+                            'Waktu Input' => '-',
+                        ];
+                    }
+                }
             }
+        });
 
-            // 1. Master Leads Sheet
-            $sheetLeads[] = [
-                'Lead ID' => $lead->id,
-                'Nama Perusahaan' => $lead->company_name,
-                'Brand / Merek' => $lead->brand ?: '-',
-                'Industri' => $lead->industry?->name ?: 'Unassigned',
-                'Sub Industri' => $lead->subIndustry?->name ?: '-',
-                'Kategori Bisnis' => $lead->businessCategory?->name ?: '-',
-                'Lokasi / Wilayah' => $this->extractLocationForExport($lead->address) ?: '-',
-                'Alamat Lengkap' => $lead->address ?: '-',
-                'Website' => $lead->website ?: '-',
-                'Telepon Kantor' => $lead->phone ?: '-',
-                'Email Kantor' => $lead->email ?: '-',
-                'Skor Lead (0-100)' => $lead->lead_score ?? 0,
-                'Grade' => self::gradeForScoreExport($lead->lead_score),
-                'Status Kualifikasi' => $lead->qualification_status ?: 'unassessed',
-                'Funnel Stage' => $lead->funnelStage?->name ?: 'Discovery',
-                'Produk Tertarik' => $lead->product?->name ?: 'General',
-                'Sales Owner' => $lead->owner?->name ?: 'Unassigned',
-                'Sales Owner Email' => $lead->owner?->email ?: '-',
-                'Presales Owner' => $lead->presalesOwner?->name ?: '-',
-                'Account Manager (AM)' => $lead->amOwner?->name ?: '-',
-                'CSM Owner' => $lead->csmOwner?->name ?: '-',
-                'Estimasi Closing (IDR)' => $lead->estimated_closing_amount ? (float) $lead->estimated_closing_amount : 0,
-                'Realisasi Closing (IDR)' => $lead->realized_closing_amount ? (float) $lead->realized_closing_amount : 0,
-                'Sumber Prospek' => $primarySource?->source_type ?: '-',
-                'Kanal Sumber' => $primarySource?->channelType?->name ?: '-',
-                'Status Duplikasi' => $lead->duplicate_status ?: 'clean',
-                'Jumlah Kontak Terdaftar' => $lead->contacts->count(),
-                'Tanggal Dibuat' => $lead->created_at?->format('Y-m-d H:i:s') ?: '-',
-            ];
-
-            // 2. AI Intelligence Sheet
-            $q1 = isset($bantcQuestions[0]) ? (is_array($bantcQuestions[0]) ? ($bantcQuestions[0]['question'] ?? '') : $bantcQuestions[0]) : '-';
-            $q2 = isset($bantcQuestions[1]) ? (is_array($bantcQuestions[1]) ? ($bantcQuestions[1]['question'] ?? '') : $bantcQuestions[1]) : '-';
-            $q3 = isset($bantcQuestions[2]) ? (is_array($bantcQuestions[2]) ? ($bantcQuestions[2]['question'] ?? '') : $bantcQuestions[2]) : '-';
-
-            $sheetAi[] = [
-                'Lead ID' => $lead->id,
-                'Nama Perusahaan' => $lead->company_name,
-                'Lead Score' => $lead->lead_score ?? 0,
-                'Grade' => self::gradeForScoreExport($lead->lead_score),
-                'Status Kualifikasi' => $lead->qualification_status ?: 'unassessed',
-                'BANT - Anggaran (Budget)' => $lead->budget ?: '-',
-                'BANT - Otoritas (Authority)' => $lead->authority ?: '-',
-                'BANT - Kebutuhan (Needs)' => $lead->needs ?: '-',
-                'BANT - Timeline' => $lead->timeline ?: '-',
-                'Kompetitor Disebut' => $lead->competitor ?: '-',
-                'AI Profiling - Model Bisnis' => $aiProfile['business_model'] ?? $aiAnalysis?->company_summary ?? '-',
-                'AI Profiling - Target Pasar' => $aiProfile['target_market'] ?? $aiAnalysis?->potential_use_case ?? '-',
-                'AI Profiling - Skala Karyawan' => $lead->company_size_estimate ?: ($aiProfile['company_size'] ?? '-'),
-                'Produk Fit (Top Match)' => $topMatch?->product?->name ?: ($lead->product?->name ?: '-'),
-                'Skor Fit Produk (%)' => $topMatch?->match_score ? "{$topMatch->match_score}%" : '-',
-                'Level Kecocokan' => $topMatch?->match_level ?: '-',
-                'Alasan Kecocokan Produk' => $topMatch?->match_reason ?: '-',
-                'AI Rekomendasi Pendekatan' => $aiAnalysis?->suggested_approach ?: ($topMatch?->recommended_approach ?: '-'),
-                'AI Risiko Insight' => $aiAnalysis?->risk_insight ?: '-',
-                'AI Urgensi' => $aiAnalysis?->urgency_level ?: '-',
-                'AI Question Guide 1' => $q1 ?: '-',
-                'AI Question Guide 2' => $q2 ?: '-',
-                'AI Question Guide 3' => $q3 ?: '-',
-                'AI Penjelasan Kualifikasi' => $lead->ai_explanation ?: '-',
-                'AI Processing Status' => $lead->ai_processing_status ?: 'ready',
-            ];
-
-            // 3. Contacts Sheet
-            foreach ($lead->contacts as $contact) {
-                $sheetContacts[] = [
-                    'Lead ID' => $lead->id,
-                    'Nama Perusahaan' => $lead->company_name,
-                    'Nama Lengkap PIC' => $contact->name ?: '-',
-                    'Jabatan / Title' => $contact->title ?: '-',
-                    'Departemen' => $contact->department ?: '-',
-                    'Seniority Level' => $contact->seniority_level ?: '-',
-                    'Email' => $contact->email ?: '-',
-                    'No. Telepon / WhatsApp' => $contact->phone ?: '-',
-                    'Primary Contact' => $contact->is_primary ? 'Ya' : 'Tidak',
-                    'Email Verified' => $contact->email_verified ? 'Verified' : 'Unverified',
-                    'LinkedIn URL' => $contact->linkedin_url ?: '-',
-                    'Confidence Score' => $contact->confidence_score ? "{$contact->confidence_score}%" : '-',
-                    'Do Not Contact' => $contact->do_not_contact ? 'Ya' : 'Tidak',
-                    'Tanggal Didaftarkan' => $contact->created_at?->format('Y-m-d H:i:s') ?: '-',
-                ];
-            }
-
-            // 4. Activities Sheet
-            foreach ($lead->activities as $activity) {
-                $sheetActivities[] = [
-                    'Lead ID' => $lead->id,
-                    'Nama Perusahaan' => $lead->company_name,
-                    'Tipe Aktivitas' => ucfirst($activity->type ?: 'Activity'),
-                    'Judul / Subjek' => $activity->title ?: '-',
-                    'Status' => ucfirst($activity->status ?: 'Planned'),
-                    'Tanggal Aktivitas' => $activity->activity_date ? (string) $activity->activity_date : ($activity->created_at?->format('Y-m-d') ?: '-'),
-                    'Catatan Notulen' => $activity->notes ?: '-',
-                    'Rangkuman Rapat AI' => $lead->general_meeting_summary ?: ($lead->discovery_meeting_summary ?: ($lead->demo_meeting_summary ?: '-')),
-                    'Waktu Input' => $activity->created_at?->format('Y-m-d H:i:s') ?: '-',
-                ];
-            }
+        try {
+            AuditService::log('export', 'leads', null, null, [
+                'count' => $totalLeads,
+                'scope' => $scope,
+                'format' => 'json',
+                'sheets' => array_keys(array_filter($requestedSheets)),
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('Audit log failed during lead JSON export', ['error' => $e->getMessage()]);
         }
 
         return response()->json([
             'success' => true,
-            'total_leads' => count($leads),
+            'total_leads' => $totalLeads,
             'scope' => $scope,
             'exported_at' => now()->format('Y-m-d H:i:s'),
             'data' => [
@@ -1183,17 +1516,55 @@ class LeadController extends Controller
     }
 
     /**
-     * Enhanced Streamed CSV export with consolidated primary contact and AI intelligence columns
+     * Enhanced Streamed CSV export with consolidated primary contact and AI intelligence columns.
+     * Streams rows in chunks to keep memory usage flat even on large databases.
      */
-    private function exportCsvStream($leads): StreamedResponse
+    private function exportCsvStream($query, string $scope): StreamedResponse
     {
+        $query->select([
+            'id', 'company_name', 'brand', 'industry_id', 'sub_industry_id', 'business_category_id',
+            'address', 'website', 'phone', 'email', 'lead_score', 'qualification_status',
+            'budget', 'authority', 'needs', 'timeline', 'funnel_stage_id', 'product_id',
+            'owner_id', 'presales_owner_id', 'am_owner_id', 'csm_owner_id',
+            'duplicate_status', 'estimated_closing_amount', 'realized_closing_amount', 'created_at',
+        ])->with([
+            'industry:id,name',
+            'subIndustry:id,name',
+            'businessCategory:id,name',
+            'funnelStage:id,name',
+            'product:id,name',
+            'owner:id,name,email',
+            'presalesOwner:id,name',
+            'amOwner:id,name',
+            'csmOwner:id,name',
+            'sources:id,lead_id,source_type,channel_type_id',
+            'sources.channelType:id,name',
+            'contacts:id,lead_id,name,title,phone,email,is_primary',
+            'productMatches:id,lead_id,product_id,match_score',
+            'productMatches.product:id,name',
+        ]);
+
+        $totalCount = (clone $query)->toBase()->getCountForPagination();
+
+        try {
+            AuditService::log('export', 'leads', null, null, [
+                'count' => $totalCount,
+                'scope' => $scope,
+                'format' => 'csv',
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('Audit log failed during lead CSV export', ['error' => $e->getMessage()]);
+        }
+
         $headers = [
-            'Content-Type' => 'text/csv',
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="leads_export_'.now()->format('Ymd_His').'.csv"',
         ];
 
-        return response()->stream(function () use ($leads) {
+        return response()->stream(function () use ($query) {
             $out = fopen('php://output', 'w');
+            // UTF-8 BOM for clean Excel compatibility
+            fwrite($out, "\xEF\xBB\xBF");
             fputcsv($out, [
                 'ID', 'Company', 'Brand', 'Industry', 'Sub Industry', 'Business Category',
                 'Location', 'Address', 'Website', 'Phone', 'Email',
@@ -1206,51 +1577,53 @@ class LeadController extends Controller
                 'Estimated Closing Amount', 'Realized Closing Amount', 'Created',
             ]);
 
-            foreach ($leads as $lead) {
-                $primarySource = $lead->sources->first();
-                $primaryContact = $lead->contacts->firstWhere('is_primary', true) ?: $lead->contacts->first();
-                $topMatch = $lead->productMatches->sortByDesc('match_score')->first();
+            $query->chunk(200, function ($leads) use ($out) {
+                foreach ($leads as $lead) {
+                    $primarySource = $lead->sources->first();
+                    $primaryContact = $lead->contacts->firstWhere('is_primary', true) ?: $lead->contacts->first();
+                    $topMatch = $lead->productMatches->sortByDesc('match_score')->first();
 
-                fputcsv($out, [
-                    $lead->id,
-                    $lead->company_name,
-                    $lead->brand,
-                    $lead->industry?->name,
-                    $lead->subIndustry?->name,
-                    $lead->businessCategory?->name,
-                    $this->extractLocationForExport($lead->address),
-                    $lead->address,
-                    $lead->website,
-                    $lead->phone,
-                    $lead->email,
-                    $lead->lead_score,
-                    self::gradeForScoreExport($lead->lead_score),
-                    $lead->qualification_status,
-                    $lead->budget,
-                    $lead->authority,
-                    $lead->needs,
-                    $lead->timeline,
-                    $lead->funnelStage?->name,
-                    $lead->product?->name,
-                    $topMatch?->product?->name,
-                    $topMatch?->match_score ? "{$topMatch->match_score}%" : null,
-                    $lead->owner?->name,
-                    $lead->owner?->email,
-                    $lead->presalesOwner?->name,
-                    $lead->amOwner?->name,
-                    $lead->csmOwner?->name,
-                    $primaryContact?->name,
-                    $primaryContact?->title,
-                    $primaryContact?->phone,
-                    $primaryContact?->email,
-                    $primarySource?->source_type,
-                    $primarySource?->channelType?->name,
-                    $lead->duplicate_status,
-                    $lead->estimated_closing_amount,
-                    $lead->realized_closing_amount,
-                    $lead->created_at?->toDateTimeString(),
-                ]);
-            }
+                    fputcsv($out, [
+                        $lead->id,
+                        $this->formatExportText($lead->company_name, ''),
+                        $this->formatExportText($lead->brand, ''),
+                        $this->formatExportText($lead->industry?->name, ''),
+                        $this->formatExportText($lead->subIndustry?->name, ''),
+                        $this->formatExportText($lead->businessCategory?->name, ''),
+                        $this->formatExportText($this->extractLocationForExport($lead->address), ''),
+                        $this->formatExportText($lead->address, ''),
+                        $this->formatExportText($lead->website, ''),
+                        $this->formatExportText($lead->phone, ''),
+                        $this->formatExportText($lead->email, ''),
+                        $lead->lead_score,
+                        self::gradeForScoreExport($lead->lead_score),
+                        $this->formatExportText($lead->qualification_status, ''),
+                        $this->formatExportText($lead->budget, ''),
+                        $this->formatExportText($lead->authority, ''),
+                        $this->formatExportText($lead->needs, ''),
+                        $this->formatExportText($lead->timeline, ''),
+                        $this->formatExportText($lead->funnelStage?->name, ''),
+                        $this->formatExportText($lead->product?->name, ''),
+                        $this->formatExportText($topMatch?->product?->name, ''),
+                        $topMatch?->match_score ? "{$topMatch->match_score}%" : '',
+                        $this->formatExportText($lead->owner?->name, ''),
+                        $this->formatExportText($lead->owner?->email, ''),
+                        $this->formatExportText($lead->presalesOwner?->name, ''),
+                        $this->formatExportText($lead->amOwner?->name, ''),
+                        $this->formatExportText($lead->csmOwner?->name, ''),
+                        $this->formatExportText($primaryContact?->name, ''),
+                        $this->formatExportText($primaryContact?->title, ''),
+                        $this->formatExportText($primaryContact?->phone, ''),
+                        $this->formatExportText($primaryContact?->email, ''),
+                        $this->formatExportText($primarySource?->source_type, ''),
+                        $this->formatExportText($primarySource?->channelType?->name, ''),
+                        $this->formatExportText($lead->duplicate_status, ''),
+                        $lead->estimated_closing_amount,
+                        $lead->realized_closing_amount,
+                        $lead->created_at?->toDateTimeString(),
+                    ]);
+                }
+            });
 
             fclose($out);
         }, 200, $headers);
