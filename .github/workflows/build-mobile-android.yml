@@ -1,0 +1,57 @@
+name: Build Leadsy Mobile Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Target Leadsy Server URL'
+        required: false
+        default: 'https://leadsy.tech'
+
+jobs:
+  build-android-apk:
+    name: Build Android APK (Capacitor + NFC IsoDep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Capacitor & Generate Android Project
+        working-directory: mobile
+        env:
+          LEADSY_MOBILE_SERVER_URL: ${{ github.event.inputs.server_url || 'https://leadsy.tech' }}
+        run: |
+          npm install
+          npx cap add android
+          chmod +x scripts/apply-native-plugins.sh
+          ./scripts/apply-native-plugins.sh
+          npx cap sync android
+
+      - name: Assemble Debug APK
+        working-directory: mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Leadsy Mobile APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: leadsy-mobile-android-apk
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

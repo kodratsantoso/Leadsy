@@ -454,6 +454,25 @@ Route::middleware(['session.timeout', 'auth:sanctum'])->group(function () {
     Route::post('finance/run-scheduler', [\App\Http\Controllers\Api\FinanceHubController::class, 'runSchedulerManual'])->middleware('permission:leads.edit');
     Route::post('finance/mekari-sign/send', [\App\Http\Controllers\Api\FinanceHubController::class, 'sendMekariSign'])->middleware('permission:leads.edit');
 
+    // e-Money NFC & Field Expense Claims (Visit + Daily Operational, 2-Stage Manager -> Finance Approval)
+    Route::prefix('emoney')->group(function () {
+        Route::get('overview', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'overview']);
+        Route::get('cards', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'listCards']);
+        Route::post('cards', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'storeCard']);
+        Route::put('cards/{card}', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'updateCard']);
+        Route::post('tap', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'recordTap']);
+        Route::get('cards/{card}/transactions', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'cardTransactions']);
+        Route::get('claims', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'listClaims']);
+        Route::post('claims', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'storeClaim']);
+        Route::get('claims/{claim}', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'showClaim']);
+        Route::post('claims/{claim}/submit', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'submitClaim']);
+        Route::post('claims/{claim}/approve-manager', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'approveManager']);
+        Route::post('claims/{claim}/approve-finance', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'approveFinance']);
+        Route::post('claims/{claim}/settle', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'settleClaim']);
+        Route::post('claims/{claim}/reject', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'rejectClaim']);
+        Route::get('claims/{claim}/receipt', [\App\Http\Controllers\Api\EmoneyExpenseController::class, 'downloadReceipt']);
+    });
+
     // Product document branding
     Route::get('products/{product}/logo', [\App\Http\Controllers\Api\ProductController::class, 'getLogo']);
     Route::post('products/{product}/logo', [\App\Http\Controllers\Api\ProductController::class, 'uploadLogo'])->middleware('permission:products.edit');

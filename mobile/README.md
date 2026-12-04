@@ -1,51 +1,78 @@
-# Leadsy Mobile
+# Leadsy Mobile (Android & iOS) — Native NFC e-Money Shell
 
-Leadsy Mobile is the field-sales companion app for Android and iOS. It focuses on daily sales work: assigned leads, quick contact actions, follow-up context, sales visits, GPS clock-in/out, photo evidence, client signature, and fake-location risk signals.
+Proyek **Capacitor** ini membungkus aplikasi web **Leadsy (`https://leadsy.tech`)** menjadi aplikasi native Android & iOS dengan plugin native **`LeadsyEmoneyNfc`** untuk membaca kartu e-Money Indonesia (**Mandiri e-Money**, **BCA Flazz Gen 2**, **BNI TapCash**, dan **BRI BRIZZI**).
 
-Current release: **v1.1.0**.
+> Karena aplikasi ini memuat UI web live dari `https://leadsy.tech`, setiap pembaruan UI/API di web Leadsy otomatis langsung muncul di HP tanpa perlu rebuild APK/IPA (rebuild hanya dibutuhkan jika kode plugin native di `mobile/native-src/` berubah).
 
-## MVP Scope
+---
 
-- Login with the existing Leadsy API token flow.
-- Lead inbox for assigned/visible leads.
-- Lead detail with call, WhatsApp, email, and Maps actions.
-- Sales visit clock-in and clock-out.
-- GPS capture with accuracy and distance checks on the backend.
-- Photo evidence captured from the device camera.
-- Client signature capture.
-- Visit result and notes.
-- Basic anti-fake-location risk signals from the device plus backend validation.
+## 1. Cara Tercepat Mendapatkan APK Android (1-Klik via GitHub Actions)
 
-## Run Locally
+Tidak perlu install Android Studio di laptop untuk uji pilot:
+1. Buka tab **Actions** di repository GitHub `virtuenet-prasetia/leadsy`.
+2. Pilih workflow **`Build Leadsy Mobile Android APK`**.
+3. Klik **Run workflow** (default server: `https://leadsy.tech`).
+4. Setelah selesai (~3–5 menit), unduh artifact **`leadsy-mobile-android-apk`** (`app-debug.apk`) dan install langsung ke HP Android tim sales.
 
-Fastest path with Expo Go:
+---
 
-```bash
-npm run mobile:expo-go
-```
+## 2. Build Lokal di Laptop (Android Studio)
 
-This detects the machine LAN IP, sets `EXPO_PUBLIC_API_BASE_URL` to `http://<LAN-IP>:3001/api`, and starts Expo in LAN mode. Install Expo Go on Android/iOS, then scan the QR code.
+Prasyarat: Node.js 20+, JDK 17, dan Android Studio (Android SDK API 34).
 
 ```bash
-npm --prefix mobile install
-npm --prefix mobile run start
+cd mobile
+npm install
+npx cap add android
+chmod +x scripts/apply-native-plugins.sh
+./scripts/apply-native-plugins.sh
+npx cap sync android
+
+# Build APK Debug via Gradle
+npm run build:android:debug
+# Output: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+
+# Atau buka di Android Studio
+npm run open:android
 ```
 
-Set the backend URL:
+---
 
-```bash
-cp mobile/.env.example mobile/.env
-```
+## 3. Checklist Uji Fisik 4 Kartu Bank (Android Pilot)
 
-For Android emulator, use a reachable host such as `http://10.0.2.2:8000/api`. For a physical device, use the LAN IP of the backend machine or the deployed VPS API URL.
+1. Install APK di HP Android ber-NFC dan aktifkan NFC di Pengaturan HP.
+2. Login ke Leadsy, buka menu **Finance Hub → e-Money & Expenses**.
+3. Pastikan banner status menampilkan **`NFC Hardware Ready`**.
+4. Klik **Tap e-Money (NFC)**, centang **Diagnostic APDU Meta**, lalu tempelkan satu per satu:
+   - **Mandiri e-Money** (cek No. Kartu masked, Saldo, dan Riwayat Transaksi).
+   - **BCA Flazz Gen 2** (pastikan kartu berlogo NFC/Wi-Fi).
+   - **BNI TapCash** (cek Saldo & Riwayat Transaksi).
+   - **BRI BRIZZI** (cek Saldo & gunakan mode *Selisih Saldo Tap Awal → Tap Akhir* bila log transaksi terkunci).
+5. Jika ada batch kartu tertentu yang gagal terbaca, kirimkan hasil `raw_apdu_meta` dari pesan diagnostic agar byte APDU di `IndonesianEmoneyParser.kt` dapat langsung dikalibrasi.
 
-## Distribution
+---
 
-Android users can install from Google Play, an internal testing track, or a signed APK/AAB distributed by the team. iOS users install from the Apple App Store or TestFlight. Expo EAS Build is the recommended packaging path:
+## 4. Persiapan Paralel iOS (Apple Developer & TestFlight)
 
-```bash
-npx eas build --platform android
-npx eas build --platform ios
-```
+Struktur plugin Swift CoreNFC (`mobile/native-src/ios/Plugins/LeadsyEmoneyNfcPlugin.swift`) sudah siap pakai. Langkah aktivasi iOS:
 
-Production releases should use the deployed Leadsy API URL in `EXPO_PUBLIC_API_BASE_URL`.
+1. **Daftar Apple Developer Program ($99/tahun):**
+   - **Organization (atas nama PT):** Siapkan **D-U-N-S Number** PT (proses verifikasi ~1–2 minggu).
+   - **Individual (pilot cepat):** Biasanya aktif dalam 24–48 jam.
+2. **Generate & Konfigurasi Project iOS (di Mac dengan Xcode):**
+   ```bash
+   cd mobile
+   npm install
+   npx cap add ios
+   ./scripts/apply-native-plugins.sh
+   npx cap sync ios
+   npm run open:ios
+   ```
+3. **Di Xcode:**
+   - Pilih target **App → Signing & Capabilities** → pilih Team Apple Developer Anda.
+   - Klik **+ Capability** → tambahkan **Near Field Communication Tag Reading**.
+   - Gabungkan isi `native-src/ios/Info.plist.snippet.xml` ke `ios/App/App/Info.plist` (berisi `NFCReaderUsageDescription` dan daftar AID 4 bank).
+   - Pastikan file entitlements memuat `TAG` seperti pada `native-src/ios/App.entitlements.template`.
+   - Tambahkan `Plugins/LeadsyEmoneyNfcPlugin.swift` dan `LeadsyEmoneyNfcPlugin.m` ke target Build Phases di Xcode.
+4. **Distribusi ke iPhone Tim:**
+   - **Product → Archive → Distribute App → TestFlight & App Store** → undang email Apple ID tim via TestFlight (tanpa perlu review App Store penuh untuk Internal Testing!).

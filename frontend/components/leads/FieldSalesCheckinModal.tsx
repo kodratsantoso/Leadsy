@@ -10,8 +10,9 @@ import { apiFetch } from '@/lib/apiFetch';
 import { queueOfflineAction, useOfflineSync } from '@/lib/offline/offlineSyncManager';
 import { 
   MapPin, Navigation, WifiOff, Wifi, CheckCircle2, 
-  Loader2, Camera, Clock, AlertTriangle, ShieldCheck 
+  Loader2, Camera, Clock, AlertTriangle, ShieldCheck, Nfc 
 } from 'lucide-react';
+import { BANK_LABELS, isNativeNfcAvailable, scanEmoneyCard } from '@/lib/emoney/nfcBridge';
 
 interface FieldSalesCheckinModalProps {
   leadId: number;
@@ -45,6 +46,45 @@ export function FieldSalesCheckinModal({
   const [meetingOutcome, setMeetingOutcome] = useState('Tertarik & Siap Demo Solusi');
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isScanningNfc, setIsScanningNfc] = useState(false);
+  const [nfcTapSummary, setNfcTapSummary] = useState<{
+    bank: string;
+    masked: string;
+    balance: number;
+    spend: number;
+  } | null>(null);
+
+  const handleTapEmoney = async () => {
+    setIsScanningNfc(true);
+    try {
+      const scan = await scanEmoneyCard({ timeoutMs: 20000 });
+      const res = await apiFetch('/emoney/tap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...scan,
+          lead_id: leadId,
+          tap_context: 'clock_in',
+          lat: coords?.lat,
+          lng: coords?.lng,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.message || 'Gagal mencatat tap e-Money.');
+      const data = json.data;
+      setNfcTapSummary({
+        bank: BANK_LABELS[data.card.issuer_bank] ?? data.card.issuer_bank,
+        masked: data.card.card_number_masked,
+        balance: data.card.last_known_balance,
+        spend: data.detected_spend_idr ?? 0,
+      });
+      toast.success('e-Money Tercatat', `Saldo Rp ${Number(data.card.last_known_balance).toLocaleString('id-ID')} tertaut ke kunjungan ${leadName}.`);
+    } catch (err: any) {
+      toast.error('Scan e-Money Gagal', err?.message || 'Tidak dapat membaca kartu e-Money.');
+    } finally {
+      setIsScanningNfc(false);
+    }
+  };
 
   // Auto detect GPS when modal opens
   useEffect(() => {
@@ -257,6 +297,45 @@ export function FieldSalesCheckinModal({
               placeholder="Tuliskan poin pembahasan, PIC yang ditemui, kendala teknis, atau follow-up yang disepakati..."
               className="w-full text-xs rounded-lg border border-input bg-background p-2.5 text-foreground placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-brand"
             />
+          </div>
+
+          {/* Optional e-Money NFC Tap for Visit Toll/Parking Tracking */}
+          <div className="p-3 rounded-xl border border-border bg-muted/20 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                <Nfc className="h-4 w-4 text-[var(--brand)]" />
+                Catat Biaya Tol/Parkir e-Money (Opsional)
+              </span>
+              {isNativeNfcAvailable() ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs gap-1"
+                  onClick={handleTapEmoney}
+                  disabled={isScanningNfc || !isOnline}
+                >
+                  {isScanningNfc ? <Loader2 className="h-3 w-3 animate-spin" /> : <Nfc className="h-3 w-3" />}
+                  {isScanningNfc ? 'Tempelkan Kartu...' : 'Tap e-Money'}
+                </Button>
+              ) : (
+                <Badge variant="neutral" className="text-[10px]">Khusus Leadsy Mobile</Badge>
+              )}
+            </div>
+            {nfcTapSummary ? (
+              <div className="text-xs rounded-lg bg-[color-mix(in_oklch,var(--status-success)_10%,transparent)] text-[var(--status-success)] px-2.5 py-2 flex items-center justify-between">
+                <span>
+                  {nfcTapSummary.bank} ({nfcTapSummary.masked}) · Saldo Rp {nfcTapSummary.balance.toLocaleString('id-ID')}
+                </span>
+                {nfcTapSummary.spend > 0 && (
+                  <span className="font-semibold">Terpakai Rp {nfcTapSummary.spend.toLocaleString('id-ID')}</span>
+                )}
+              </div>
+            ) : (
+              <p className="text-[11px] text-muted-foreground">
+                Tap kartu Mandiri e-Money, BCA Flazz, BNI TapCash, atau BRI BRIZZI untuk menautkan saldo &amp; biaya tol ke kunjungan ini.
+              </p>
+            )}
           </div>
         </div>
 

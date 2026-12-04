@@ -11,7 +11,7 @@ import {
   PanelLeftClose, PanelLeftOpen,
   Globe, Key, Bell, Shield, Database, Users, Bot, Webhook, Target, Tags, GitBranch, Coins, Layers, FileText, Briefcase, Activity,
   HeartPulse, ArrowRightLeft, TestTube2, Trash2, BookOpen, Inbox, Wifi, WifiOff, LayoutGrid, Mail,
-  Receipt, FileSpreadsheet, Hash, CalendarClock, Newspaper, Menu, X, Download
+  Receipt, FileSpreadsheet, Hash, CalendarClock, Newspaper, Menu, X, Download, CreditCard
 } from "lucide-react";
 import { useOfflineSync } from "@/lib/offline/offlineSyncManager";
 import { usePwaInstall } from "@/lib/pwa/pwa-context";
@@ -85,6 +85,7 @@ export const navItems: NavItem[] = [
       { href: "/finance/faktur-pajak", icon: FileSpreadsheet, label: "Faktur Pajak (DJP)" },
       { href: "/finance/nsfp-pool", icon: Hash, label: "NSFP Pool" },
       { href: "/finance/payment-terms", icon: CalendarClock, label: "Payment Terms" },
+      { href: "/finance/expenses", icon: CreditCard, label: "e-Money & Expenses" },
     ],
   },
   {
