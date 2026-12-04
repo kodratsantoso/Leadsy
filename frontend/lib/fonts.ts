@@ -1,4 +1,4 @@
-import { Plus_Jakarta_Sans, Geist, Geist_Mono } from "next/font/google";
+import localFont from "next/font/local";
 
 /**
  * Leadsy Centralized Typography Architecture
@@ -8,29 +8,33 @@ import { Plus_Jakarta_Sans, Geist, Geist_Mono } from "next/font/google";
  * 2. Interface Typography: Geist Sans (Application Body, Navigation, Tables, Forms, Buttons, Dialogs)
  * 3. Technical Typography: Geist Mono (IDs, Endpoints, Code, JSON Payloads, Logs, Webhooks)
  *
- * All fonts are loaded with Next.js next/font/google to ensure self-hosted zero-layout-shift (CLS)
- * optimization and subresource inlining without runtime external dependencies.
+ * All fonts are self-hosted via Next.js `next/font/local` (variable WOFF2 assets in
+ * `frontend/app/fonts/`) so builds are 100% deterministic, zero-CLS, and immune to
+ * upstream Google Fonts CDN / `@next/font` loader flakes in CI/Docker.
  */
 
-export const displayFont = Plus_Jakarta_Sans({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+export const displayFont = localFont({
+  src: "../app/fonts/PlusJakartaSans-Variable.woff2",
+  weight: "400 700",
+  style: "normal",
   variable: "--font-display",
   display: "swap",
   fallback: ["system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "sans-serif"],
 });
 
-export const interfaceFont = Geist({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+export const interfaceFont = localFont({
+  src: "../app/fonts/Geist-Variable.woff2",
+  weight: "400 700",
+  style: "normal",
   variable: "--font-interface",
   display: "swap",
   fallback: ["system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "sans-serif"],
 });
 
-export const technicalFont = Geist_Mono({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+export const technicalFont = localFont({
+  src: "../app/fonts/GeistMono-Variable.woff2",
+  weight: "400 700",
+  style: "normal",
   variable: "--font-technical",
   display: "swap",
   fallback: ["ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas", "monospace"],
