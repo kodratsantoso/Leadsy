@@ -19,18 +19,30 @@ class SessionManagementController extends Controller
     public function index(Request $request): JsonResponse
     {
         $currentUser = $request->user();
-        $isSuperAdmin = $currentUser->isSuperAdmin();
+        $allowedTenantIds = $currentUser->registeredTenantIds();
 
         $query = PersonalAccessToken::query()
             ->where('tokenable_type', User::class)
             ->where('name', '!=', '2fa_token'); // Exclude ephemeral 2fa transition tokens
 
-        if (! $isSuperAdmin || ! $request->boolean('all')) {
-            $tenantId = $isSuperAdmin && $request->filled('tenant_id')
-                ? (int) $request->tenant_id
-                : (int) $currentUser->tenant_id;
-
-            $userIds = User::where('tenant_id', $tenantId)->pluck('id');
+        // Zero-trust isolation: even Superadmins only view sessions of tenants where their login email is registered
+        if ($request->filled('tenant_id')) {
+            $requestedTenantId = (int) $request->tenant_id;
+            if (! $currentUser->hasRegisteredEmailInTenant($requestedTenantId)) {
+                abort(403, 'Akses ditolak: email login Anda tidak terdaftar pada tenant tersebut.');
+            }
+            $userIds = User::withoutGlobalScopes()->where('tenant_id', $requestedTenantId)->pluck('id');
+            $query->whereIn('tokenable_id', $userIds);
+        } elseif ($currentUser->isSuperAdmin() && $request->boolean('all')) {
+            if (! empty($allowedTenantIds)) {
+                $userIds = User::withoutGlobalScopes()->whereIn('tenant_id', $allowedTenantIds)->pluck('id');
+                $query->whereIn('tokenable_id', $userIds);
+            } else {
+                $query->whereRaw('1 = 0');
+            }
+        } else {
+            $activeTenantId = (int) (\App\Support\TenantContext::getTenantId() ?? $currentUser->tenant_id ?? -1);
+            $userIds = User::withoutGlobalScopes()->where('tenant_id', $activeTenantId)->pluck('id');
             $query->whereIn('tokenable_id', $userIds);
         }
 
@@ -121,13 +133,11 @@ class SessionManagementController extends Controller
     {
         $currentUser = $request->user();
         $token = PersonalAccessToken::findOrFail($id);
-        $targetUser = User::find($token->tokenable_id);
+        $targetUser = User::withoutGlobalScopes()->find($token->tokenable_id);
 
-        // Security authorization check: Non-superadmins can only terminate sessions within their tenant
-        if (! $currentUser->isSuperAdmin()) {
-            if (! $targetUser || (int) $targetUser->tenant_id !== (int) $currentUser->tenant_id) {
-                abort(403, 'Unauthorized. You cannot terminate sessions outside your organization.');
-            }
+        // Zero-trust authorization: even Superadmins can only terminate sessions of tenants where their login email is registered
+        if (! $targetUser || ! $targetUser->tenant_id || ! $currentUser->hasRegisteredEmailInTenant((int) $targetUser->tenant_id)) {
+            abort(403, 'Unauthorized. You cannot terminate sessions outside your registered organization.');
         }
 
         $targetEmail = $targetUser?->email ?? 'unknown';
@@ -173,10 +183,9 @@ class SessionManagementController extends Controller
                     });
             });
 
-        if (! $currentUser->isSuperAdmin()) {
-            $userIds = User::where('tenant_id', $currentUser->tenant_id)->pluck('id');
-            $query->whereIn('tokenable_id', $userIds);
-        }
+        $activeTenantId = (int) (\App\Support\TenantContext::getTenantId() ?? $currentUser->tenant_id ?? -1);
+        $userIds = User::withoutGlobalScopes()->where('tenant_id', $activeTenantId)->pluck('id');
+        $query->whereIn('tokenable_id', $userIds);
 
         $idleTokens = $query->get();
         $count = $idleTokens->count();

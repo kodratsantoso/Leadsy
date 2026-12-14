@@ -21,12 +21,13 @@ class QuotationWorkflowController extends Controller
     protected function authorizeQuotationAccess(LeadQuotation $quotation): void
     {
         $user = auth()->user() ?? auth('sanctum')->user();
-        if (! $user || ($user instanceof \App\Models\User && $user->isSuperAdmin())) {
-            return;
+        if (! $user instanceof \App\Models\User) {
+            abort(401, 'Unauthenticated.');
         }
 
         $lead = \App\Models\Lead::withoutGlobalScopes()->find($quotation->lead_id);
-        if (! $lead || ($user->tenant_id && $lead->tenant_id !== $user->tenant_id)) {
+        $activeTenantId = (int) (\App\Support\TenantContext::getTenantId() ?? $user->tenant_id ?? -1);
+        if (! $lead || (int) $lead->tenant_id !== $activeTenantId || ! $user->hasRegisteredEmailInTenant((int) $lead->tenant_id)) {
             abort(403, 'Unauthorized access to quotation belonging to another tenant.');
         }
     }

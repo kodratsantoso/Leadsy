@@ -17,6 +17,11 @@ use Illuminate\Http\Request;
  */
 class LeadTrashController extends Controller
 {
+    private function activeTenantId(Request $request): int
+    {
+        return (int) (\App\Support\TenantContext::getTenantId() ?? $request->user()?->tenant_id ?? -1);
+    }
+
     /** POST /api/leads/batch-delete */
     public function batchDelete(Request $request): JsonResponse
     {
@@ -27,7 +32,9 @@ class LeadTrashController extends Controller
             'ids.*' => 'integer|exists:leads,id',
         ]);
 
-        Lead::whereIn('id', $data['ids'])->delete();
+        Lead::where('tenant_id', $this->activeTenantId($request))
+            ->whereIn('id', $data['ids'])
+            ->delete();
 
         return response()->json(['message' => 'Leads deleted successfully']);
     }
@@ -38,13 +45,12 @@ class LeadTrashController extends Controller
         $retentionDays = max(1, (int) $request->input('retention_days', 90));
         $now = Carbon::now();
         $cutoff = $now->copy()->subDays($retentionDays);
+        $activeTenantId = $this->activeTenantId($request);
 
+        // Strict tenant isolation: even super_admin only sees trashed leads of the active registered tenant
         $query = Lead::onlyTrashed()
+            ->where('tenant_id', $activeTenantId)
             ->with(['industry', 'sources.channelType', 'owner']);
-
-        if (! $request->user()->isSuperAdmin()) {
-            $query->where('tenant_id', $request->user()->tenant_id);
-        }
 
         // Search
         if ($request->filled('search')) {
@@ -77,11 +83,8 @@ class LeadTrashController extends Controller
             }
         }
 
-        // Summary calculations
-        $summaryBaseQuery = Lead::onlyTrashed();
-        if (! $request->user()->isSuperAdmin()) {
-            $summaryBaseQuery->where('tenant_id', $request->user()->tenant_id);
-        }
+        // Summary calculations (strictly scoped to active registered tenant)
+        $summaryBaseQuery = Lead::onlyTrashed()->where('tenant_id', $activeTenantId);
         if ($request->filled('search')) {
             $search = '%' . trim($request->search) . '%';
             $summaryBaseQuery->where(function ($q) use ($search) {
@@ -147,9 +150,10 @@ class LeadTrashController extends Controller
     /** POST /api/leads/{id}/restore */
     public function restore(Request $request, $id): JsonResponse
     {
-        $lead = Lead::onlyTrashed()->findOrFail($id);
+        $activeTenantId = $this->activeTenantId($request);
+        $lead = Lead::onlyTrashed()->where('tenant_id', $activeTenantId)->findOrFail($id);
 
-        if (! $request->user()->isSuperAdmin() && $lead->tenant_id !== $request->user()->tenant_id) {
+        if (! $request->user()->hasRegisteredEmailInTenant((int) $lead->tenant_id)) {
             abort(403, 'Akses ditolak.');
         }
 
@@ -173,7 +177,10 @@ class LeadTrashController extends Controller
             'ids.*' => 'integer',
         ]);
 
-        $restored = Lead::onlyTrashed()->whereIn('id', $data['ids'])->restore();
+        $restored = Lead::onlyTrashed()
+            ->where('tenant_id', $this->activeTenantId($request))
+            ->whereIn('id', $data['ids'])
+            ->restore();
 
         AuditService::log('batch_restore', 'leads', null, null, [
             'ids' => $data['ids'],
@@ -191,7 +198,9 @@ class LeadTrashController extends Controller
     {
         abort_unless($request->user()->isSuperAdmin(), 403, 'Hanya super_admin yang dapat menghapus lead secara permanen.');
 
-        $lead = Lead::onlyTrashed()->findOrFail($id);
+        $lead = Lead::onlyTrashed()
+            ->where('tenant_id', $this->activeTenantId($request))
+            ->findOrFail($id);
 
         AuditService::log('force_deleted', 'leads', $lead);
 
@@ -212,7 +221,10 @@ class LeadTrashController extends Controller
             'ids.*' => 'integer',
         ]);
 
-        $leads = Lead::onlyTrashed()->whereIn('id', $data['ids'])->get();
+        $leads = Lead::onlyTrashed()
+            ->where('tenant_id', $this->activeTenantId($request))
+            ->whereIn('id', $data['ids'])
+            ->get();
         $count = $leads->count();
 
         foreach ($leads as $lead) {
@@ -238,7 +250,10 @@ class LeadTrashController extends Controller
         $retentionDays = max(1, (int) $request->input('retention_days', 90));
         $cutoff = Carbon::now()->subDays($retentionDays);
 
-        $leads = Lead::onlyTrashed()->where('deleted_at', '<', $cutoff)->get();
+        $leads = Lead::onlyTrashed()
+            ->where('tenant_id', $this->activeTenantId($request))
+            ->where('deleted_at', '<', $cutoff)
+            ->get();
         $count = $leads->count();
 
         foreach ($leads as $lead) {

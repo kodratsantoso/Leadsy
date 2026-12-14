@@ -962,11 +962,23 @@ function IntegrationsSettingsContent() {
         Object.entries(baseFieldMapping).filter(([, larkField]) => larkField.trim() !== "")
       );
 
+      const normalizedAppToken = (() => {
+        const trimmed = baseAppToken.trim();
+        if (!trimmed.includes("http")) return trimmed;
+        try {
+          const url = new URL(trimmed);
+          const parts = url.pathname.split("/");
+          const idx = parts.indexOf("base");
+          if (idx >= 0 && parts[idx + 1]) return parts[idx + 1];
+        } catch {}
+        return trimmed;
+      })();
+
       const res = await apiFetch('/api/lark/base/mappings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          app_token: baseAppToken,
+          app_token: normalizedAppToken,
           table_id: selectedBaseTable.table_id,
           table_name: selectedBaseTable.name,
           sync_direction: baseSyncDirection,

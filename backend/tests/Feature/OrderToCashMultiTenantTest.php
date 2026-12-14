@@ -216,7 +216,7 @@ class OrderToCashMultiTenantTest extends TestCase
         $soResponse->assertStatus(200);
     }
 
-    public function test_superadmin_can_bypass_tenant_isolation_on_quotation(): void
+    public function test_superadmin_cannot_bypass_tenant_isolation_on_quotation_without_registered_email(): void
     {
         $superAdminRole = Role::firstOrCreate(['name' => 'super_admin'], ['display_name' => 'Super Administrator']);
         $superAdmin = User::create([
@@ -240,10 +240,12 @@ class OrderToCashMultiTenantTest extends TestCase
             'created_by' => $this->userA->id,
         ]);
 
+        // Zero-trust rule: even a SaaS Platform Superadmin cannot view Tenant A's quotation
+        // when their login email is not registered on Tenant A.
         $response = $this->actingAs($superAdmin, 'sanctum')
             ->getJson("/api/quotations/{$quotationA->id}");
 
-        $response->assertStatus(200);
+        $response->assertStatus(403);
     }
 
     private function setupCurrency(): void

@@ -76,11 +76,15 @@ class TaxonomyPresetController extends Controller
     private function resolveTargetTenantId(Request $request, ?int $requestedTenantId = null): int
     {
         $user = $request->user();
-        if ($requestedTenantId && $user && method_exists($user, 'isSuperAdmin') && $user->isSuperAdmin()) {
+        if ($requestedTenantId) {
+            if (! $user || ! $user->hasRegisteredEmailInTenant($requestedTenantId)) {
+                abort(403, 'Akses ditolak: email login Anda tidak terdaftar pada tenant tujuan.');
+            }
+
             return $requestedTenantId;
         }
 
-        return (int) ($user?->tenant_id ?? 1);
+        return (int) (\App\Support\TenantContext::getTenantId() ?? $user?->tenant_id ?? -1);
     }
 }
 

@@ -184,6 +184,22 @@ function normalizeFieldName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+function extractBaseAppToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.includes("http")) return trimmed;
+  try {
+    const url = new URL(trimmed);
+    const parts = url.pathname.split("/");
+    const baseIndex = parts.indexOf("base");
+    if (baseIndex >= 0 && parts.length > baseIndex + 1 && parts[baseIndex + 1]) {
+      return parts[baseIndex + 1];
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return trimmed;
+}
+
 export default function LarkBaseSettingsPage() {
   const [successMsg, setSuccessMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
@@ -346,7 +362,7 @@ export default function LarkBaseSettingsPage() {
   const saveBaseMappingMutation = useMutation({
     mutationFn: async () => {
       const payload = {
-        app_token: baseAppToken,
+        app_token: extractBaseAppToken(baseAppToken),
         table_id: selectedBaseTable?.table_id,
         table_name: selectedBaseTable?.name,
         sync_direction: baseSyncDirection,

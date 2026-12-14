@@ -129,6 +129,66 @@ class User extends Authenticatable
     }
 
     /**
+     * Zero-trust multi-tenant membership check:
+     * Even a SaaS Platform Superadmin may ONLY inspect or act upon a tenant's
+     * operational data if their login email is actively registered on that tenant.
+     */
+    public function hasRegisteredEmailInTenant(int $tenantId): bool
+    {
+        if ($tenantId <= 0 || $this->is_active === false) {
+            return false;
+        }
+
+        if ($this->tenant_id !== null && (int) $this->tenant_id === $tenantId) {
+            return true;
+        }
+
+        $email = mb_strtolower(trim((string) $this->email));
+        if ($email === '') {
+            return false;
+        }
+
+        return static::withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)
+            ->where('is_active', true)
+            ->whereRaw('LOWER(TRIM(email)) = ?', [$email])
+            ->exists();
+    }
+
+    /**
+     * All tenant IDs where this user's login email is actively registered.
+     *
+     * @return list<int>
+     */
+    public function registeredTenantIds(): array
+    {
+        if ($this->is_active === false) {
+            return [];
+        }
+
+        $ids = [];
+        if ($this->tenant_id !== null && (int) $this->tenant_id > 0) {
+            $ids[] = (int) $this->tenant_id;
+        }
+
+        $email = mb_strtolower(trim((string) $this->email));
+        if ($email !== '') {
+            $emailTenantIds = static::withoutGlobalScopes()
+                ->whereNotNull('tenant_id')
+                ->where('is_active', true)
+                ->whereRaw('LOWER(TRIM(email)) = ?', [$email])
+                ->pluck('tenant_id')
+                ->map(fn ($id) => (int) $id)
+                ->filter(fn ($id) => $id > 0)
+                ->all();
+
+            $ids = array_merge($ids, $emailTenantIds);
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
      * Check if the user has a specific permission via their role.
      */
     public function hasPermission(string $permissionName): bool

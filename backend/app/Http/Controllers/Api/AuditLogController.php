@@ -12,14 +12,28 @@ class AuditLogController extends Controller
     public function index(Request $request): JsonResponse
     {
         $currentUser = $request->user();
+        $allowedTenantIds = $currentUser->registeredTenantIds();
         $query = AuditLog::with('user.role')->orderBy('created_at', 'desc');
 
-        // Multi-tenant scoping: Non-superadmins only see their tenant's audit logs
-        if (! $currentUser->isSuperAdmin() || ! $request->boolean('all_tenants')) {
-            $tenantId = $currentUser->isSuperAdmin() && $request->filled('tenant_id')
-                ? (int) $request->tenant_id
-                : (int) $currentUser->tenant_id;
-            $query->where('tenant_id', $tenantId);
+        // Zero-trust multi-tenant scoping: EVEN Superadmins can ONLY view audit logs
+        // of tenants where their login email is actively registered.
+        $scopedTenantId = null;
+        if ($request->filled('tenant_id')) {
+            $requestedTenantId = (int) $request->tenant_id;
+            if (! $currentUser->hasRegisteredEmailInTenant($requestedTenantId)) {
+                abort(403, 'Akses ditolak: email login Anda tidak terdaftar pada tenant tersebut.');
+            }
+            $scopedTenantId = $requestedTenantId;
+            $query->where('tenant_id', $scopedTenantId);
+        } elseif ($currentUser->isSuperAdmin() && $request->boolean('all_tenants')) {
+            if (! empty($allowedTenantIds)) {
+                $query->whereIn('tenant_id', $allowedTenantIds);
+            } else {
+                $query->whereRaw('1 = 0');
+            }
+        } else {
+            $scopedTenantId = (int) (\App\Support\TenantContext::getTenantId() ?? $currentUser->tenant_id ?? -1);
+            $query->where('tenant_id', $scopedTenantId);
         }
 
         if ($request->filled('module') && $request->module !== 'all') {
@@ -69,11 +83,13 @@ class AuditLogController extends Controller
         $totalCount = $paginated->total();
         
         $criticalCount = AuditLog::query()
-            ->when(! $currentUser->isSuperAdmin() || ! $request->boolean('all_tenants'), function ($q) use ($currentUser, $request) {
-                $tenantId = $currentUser->isSuperAdmin() && $request->filled('tenant_id')
-                    ? (int) $request->tenant_id
-                    : (int) $currentUser->tenant_id;
-                $q->where('tenant_id', $tenantId);
+            ->when($scopedTenantId !== null, fn ($q) => $q->where('tenant_id', $scopedTenantId))
+            ->when($scopedTenantId === null, function ($q) use ($allowedTenantIds) {
+                if (! empty($allowedTenantIds)) {
+                    $q->whereIn('tenant_id', $allowedTenantIds);
+                } else {
+                    $q->whereRaw('1 = 0');
+                }
             })
             ->whereIn('risk_level', ['critical', 'high'])
             ->count();
@@ -82,8 +98,8 @@ class AuditLogController extends Controller
         $response['summary'] = [
             'total_events' => $totalCount,
             'high_risk_events' => $criticalCount,
-            'scope' => $currentUser->isSuperAdmin() && $request->boolean('all_tenants') ? 'global' : 'tenant',
-            'tenant_id' => $currentUser->tenant_id,
+            'scope' => $scopedTenantId === null ? 'registered_tenants' : 'tenant',
+            'tenant_id' => $scopedTenantId ?? $currentUser->tenant_id,
         ];
 
         return response()->json($response);
@@ -92,8 +108,8 @@ class AuditLogController extends Controller
     public function show(AuditLog $auditLog, Request $request): JsonResponse
     {
         $currentUser = $request->user();
-        if (! $currentUser->isSuperAdmin() && $auditLog->tenant_id !== $currentUser->tenant_id) {
-            abort(403, 'Unauthorized.');
+        if (! $auditLog->tenant_id || ! $currentUser->hasRegisteredEmailInTenant((int) $auditLog->tenant_id)) {
+            abort(403, 'Akses ditolak: email login Anda tidak terdaftar pada tenant log audit ini.');
         }
 
         return response()->json(['data' => $auditLog->load('user.role', 'tenant')]);

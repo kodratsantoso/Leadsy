@@ -23,9 +23,15 @@ class EnsureSuperAdmin
             ], 403);
         }
 
-        // Platform Superadmin panel requests bypass tenant scoping across the platform
+        // Platform Superadmin panel requests bypass tenant scoping for SaaS-level metadata ONLY,
+        // and restore previous bypass state after the response finishes.
+        $previousBypass = TenantContext::isBypass();
         TenantContext::setBypass(true);
 
-        return $next($request);
+        try {
+            return $next($request);
+        } finally {
+            TenantContext::setBypass($previousBypass);
+        }
     }
 }

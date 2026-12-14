@@ -127,12 +127,7 @@ class BusinessCategoryController extends Controller
     private function authorizeTaxonomyRecord(Request $request, ?int $recordTenantId): void
     {
         $user = $request->user();
-        if ($user && method_exists($user, 'isSuperAdmin') && $user->isSuperAdmin()) {
-            return;
-        }
-
-        $userTenantId = (int) ($user?->tenant_id ?? 0);
-        if ($recordTenantId !== null && $recordTenantId !== $userTenantId) {
+        if ($recordTenantId !== null && (! $user || ! $user->hasRegisteredEmailInTenant($recordTenantId))) {
             abort(403, 'Unauthorized access to another tenant business category.');
         }
     }

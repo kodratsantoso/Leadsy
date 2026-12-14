@@ -446,11 +446,17 @@ class LarkController extends Controller
 
         $integration = $this->tenantIntegration();
 
+        // Normalize full Lark Base URL (e.g. https://xxx.larksuite.com/base/<app_token>) to raw app_token
+        $appToken = trim((string) $request->app_token);
+        if (str_contains($appToken, 'http') && preg_match('#/base/([A-Za-z0-9_-]+)#', $appToken, $m)) {
+            $appToken = $m[1];
+        }
+
         $table = LarkBaseTable::updateOrCreate(
             [
                 'tenant_id' => $integration->tenant_id,
-                'app_token' => $request->app_token,
-                'table_id' => $request->table_id,
+                'app_token' => $appToken,
+                'table_id' => trim((string) $request->table_id),
             ],
             [
                 'lark_integration_id' => $integration->id,
@@ -509,8 +515,12 @@ class LarkController extends Controller
         $results = [];
 
         if ($request->direction === 'push') {
-            if (!$baseTable->allowsPush()) {
+            if (! $baseTable->allowsPush()) {
                 return response()->json(['success' => false, 'message' => 'Push is not allowed for this mapping direction.'], 400);
+            }
+
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(180);
             }
 
             try {
@@ -519,35 +529,44 @@ class LarkController extends Controller
                 return response()->json(['success' => false, 'message' => 'Failed to fetch base fields: ' . $this->enhanceErrorMessage($e->getMessage())], 500);
             }
 
-            $limit = min($request->integer('limit', 500), 500); // Increased limit due to batch processing
+            $limit = min($request->integer('limit', 500), 3000);
 
-            $leads = Lead::where(function ($query) use ($baseTable) {
-                $query->where('tenant_id', $baseTable->tenant_id)
-                    ->orWhereNull('tenant_id');
-            })
+            // Strict multi-tenant isolation: ONLY push leads belonging to this mapping's tenant
+            $leads = Lead::where('tenant_id', $baseTable->tenant_id)
                 ->where(function ($query) use ($baseTable) {
                     $query->whereNotExists(function ($q) use ($baseTable) {
                         $q->select(\Illuminate\Support\Facades\DB::raw(1))
-                          ->from('lark_base_record_mappings')
-                          ->whereRaw('lark_base_record_mappings.leadsy_entity_id = CAST(leads.id AS VARCHAR)')
-                          ->where('lark_base_record_mappings.leadsy_entity_type', 'lead')
-                          ->where('lark_base_table_id', $baseTable->id);
+                            ->from('lark_base_record_mappings')
+                            ->whereRaw('lark_base_record_mappings.leadsy_entity_id = CAST(leads.id AS VARCHAR)')
+                            ->where('lark_base_record_mappings.leadsy_entity_type', 'lead')
+                            ->where('lark_base_table_id', $baseTable->id);
                     })
-                    ->orWhereExists(function ($q) use ($baseTable) {
-                        $q->select(\Illuminate\Support\Facades\DB::raw(1))
-                          ->from('lark_base_record_mappings')
-                          ->whereRaw('lark_base_record_mappings.leadsy_entity_id = CAST(leads.id AS VARCHAR)')
-                          ->where('lark_base_record_mappings.leadsy_entity_type', 'lead')
-                          ->where('lark_base_table_id', $baseTable->id)
-                          ->where(function ($sq) {
-                              $sq->whereColumn('leads.updated_at', '>', 'lark_base_record_mappings.last_leadsy_updated_at')
-                                 ->orWhereNull('lark_base_record_mappings.last_leadsy_updated_at');
-                          });
-                    });
+                        ->orWhereExists(function ($q) use ($baseTable) {
+                            $q->select(\Illuminate\Support\Facades\DB::raw(1))
+                                ->from('lark_base_record_mappings')
+                                ->whereRaw('lark_base_record_mappings.leadsy_entity_id = CAST(leads.id AS VARCHAR)')
+                                ->where('lark_base_record_mappings.leadsy_entity_type', 'lead')
+                                ->where('lark_base_table_id', $baseTable->id)
+                                ->where(function ($sq) {
+                                    $sq->whereColumn('leads.updated_at', '>', 'lark_base_record_mappings.last_leadsy_updated_at')
+                                        ->orWhereNull('lark_base_record_mappings.last_leadsy_updated_at');
+                                });
+                        });
                 })
-                ->with(['industry', 'funnelStage', 'owner', 'presalesOwner', 'csmOwner', 'amOwner', 'contacts', 'activities', 'aiEvaluations', 'confidentialityAssessment'])
+                ->with([
+                    'industry', 'businessCategory', 'funnelStage',
+                    'owner.larkSsoUser', 'presalesOwner.larkSsoUser', 'csmOwner.larkSsoUser', 'amOwner.larkSsoUser',
+                    'contacts', 'activities', 'aiEvaluations', 'confidentialityAssessment',
+                ])
                 ->limit($limit)
                 ->get();
+
+            // Pre-load existing mappings for this table to avoid N+1 queries
+            $existingMappingsByLeadId = \App\Models\LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
+                ->where('leadsy_entity_type', 'lead')
+                ->whereIn('leadsy_entity_id', $leads->pluck('id')->map(fn ($id) => (string) $id)->all())
+                ->get()
+                ->keyBy('leadsy_entity_id');
 
             $creates = [];
             $updates = [];
@@ -559,22 +578,21 @@ class LarkController extends Controller
                 try {
                     $fields = LarkBaseService::mapLeadToBaseFields($lead, $baseTable->field_mapping ?: LarkBaseService::DEFAULT_LEAD_FIELD_MAPPING, $fieldDefinitions);
 
-                    $mapping = \App\Models\LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
-                        ->where('leadsy_entity_type', 'lead')
-                        ->where('leadsy_entity_id', (string) $lead->id)
-                        ->first();
-
-                    $recordId = $mapping ? $mapping->lark_record_id : $lead->external_id;
+                    $mapping = $existingMappingsByLeadId->get((string) $lead->id);
+                    $sameTableExternalId = ($lead->lark_base_id === $baseTable->app_token && $lead->lark_table_id === $baseTable->table_id)
+                        ? $lead->external_id
+                        : null;
+                    $recordId = $mapping ? $mapping->lark_record_id : $sameTableExternalId;
 
                     if ($recordId) {
                         $updates[] = [
                             'record_id' => $recordId,
-                            'fields' => (object) $fields
+                            'fields' => (object) $fields,
                         ];
                         $leadsByLarkRecordId[$recordId] = ['lead' => $lead, 'mapping' => $mapping];
                     } else {
                         $creates[] = [
-                            'fields' => (object) $fields
+                            'fields' => (object) $fields,
                         ];
                         $leadsForCreate[] = $lead;
                     }
@@ -588,30 +606,41 @@ class LarkController extends Controller
                 }
             }
 
-            // Batch Create in chunks of 500
-            foreach (array_chunk($creates, 500, true) as $chunkIndex => $chunk) {
+            // Batch Create in chunks of 500 with per-record fallback on chunk failure
+            foreach (array_chunk($creates, 500) as $chunkIndex => $chunk) {
+                $chunkLeads = array_slice($leadsForCreate, $chunkIndex * 500, count($chunk));
                 try {
                     $response = $service->batchCreateRecords($baseTable->app_token, $baseTable->table_id, array_values($chunk));
                     $createdRecords = $response['records'] ?? [];
 
                     foreach ($createdRecords as $index => $record) {
                         $recordId = $record['record_id'] ?? null;
-                        if (!$recordId) continue;
-                        
-                        $lead = $leadsForCreate[$chunkIndex * 500 + $index];
+                        if (! $recordId || ! isset($chunkLeads[$index])) {
+                            continue;
+                        }
 
-                        $mapping = \App\Models\LarkBaseRecordMapping::create([
-                            'tenant_id' => $baseTable->tenant_id,
-                            'lark_base_table_id' => $baseTable->id,
-                            'leadsy_entity_type' => 'lead',
-                            'leadsy_entity_id' => (string) $lead->id,
-                            'lark_record_id' => $recordId,
-                            'last_leadsy_updated_at' => now(),
-                            'last_sync_source' => 'leadsy',
-                        ]);
+                        $lead = $chunkLeads[$index];
 
-                        Lead::withoutEvents(function() use ($lead, $recordId) {
-                            $lead->update(['external_id' => $recordId]);
+                        \App\Models\LarkBaseRecordMapping::updateOrCreate(
+                            [
+                                'lark_base_table_id' => $baseTable->id,
+                                'leadsy_entity_type' => 'lead',
+                                'leadsy_entity_id' => (string) $lead->id,
+                            ],
+                            [
+                                'tenant_id' => $baseTable->tenant_id,
+                                'lark_record_id' => $recordId,
+                                'last_leadsy_updated_at' => now(),
+                                'last_sync_source' => 'leadsy',
+                            ]
+                        );
+
+                        Lead::withoutEvents(function () use ($lead, $recordId, $baseTable) {
+                            $lead->update([
+                                'external_id' => $recordId,
+                                'lark_base_id' => $baseTable->app_token,
+                                'lark_table_id' => $baseTable->table_id,
+                            ]);
                         });
 
                         $added++;
@@ -626,13 +655,33 @@ class LarkController extends Controller
                         ];
                     }
                 } catch (\Throwable $e) {
-                    $enhancedMessage = $this->enhanceErrorMessage($e->getMessage());
-                    $errors[] = ['message' => 'Batch Create Failed: ' . $enhancedMessage];
-                    $skipped += count($chunk);
+                    // Fallback per-record so 1 bad lead never aborts the entire 500-lead batch
+                    foreach ($chunkLeads as $lead) {
+                        $single = $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
+                        if ($single['action'] === 'added' || $single['action'] === 'updated') {
+                            $single['action'] === 'added' ? $added++ : $updated++;
+                            $count++;
+                            $results[] = [
+                                'status' => 'success',
+                                'action' => $single['action'],
+                                'lead_id' => $lead->id,
+                                'company_name' => $lead->company_name,
+                                'lark_record_id' => $single['record_id'],
+                                'reason' => null,
+                            ];
+                        } else {
+                            $errors[] = [
+                                'lead_id' => $lead->id,
+                                'company_name' => $lead->company_name,
+                                'message' => $this->enhanceErrorMessage((string) ($single['reason'] ?? $e->getMessage())),
+                            ];
+                            $skipped++;
+                        }
+                    }
                 }
             }
 
-            // Batch Update in chunks of 500
+            // Batch Update in chunks of 500 with per-record fallback (handles deleted Lark records via auto-recreate)
             foreach (array_chunk($updates, 500) as $chunk) {
                 try {
                     $response = $service->batchUpdateRecords($baseTable->app_token, $baseTable->table_id, $chunk);
@@ -640,13 +689,15 @@ class LarkController extends Controller
 
                     foreach ($updatedRecords as $record) {
                         $recordId = $record['record_id'] ?? null;
-                        if (!$recordId || !isset($leadsByLarkRecordId[$recordId])) continue;
-                        
+                        if (! $recordId || ! isset($leadsByLarkRecordId[$recordId])) {
+                            continue;
+                        }
+
                         $data = $leadsByLarkRecordId[$recordId];
                         $lead = $data['lead'];
                         $mapping = $data['mapping'];
 
-                        if (!$mapping) {
+                        if (! $mapping) {
                             $mapping = \App\Models\LarkBaseRecordMapping::create([
                                 'tenant_id' => $baseTable->tenant_id,
                                 'lark_base_table_id' => $baseTable->id,
@@ -673,19 +724,57 @@ class LarkController extends Controller
                         ];
                     }
                 } catch (\Throwable $e) {
-                    $enhancedMessage = $this->enhanceErrorMessage($e->getMessage());
-                    $errors[] = ['message' => 'Batch Update Failed: ' . $enhancedMessage];
-                    $skipped += count($chunk);
+                    // Fallback per-record so a single deleted/invalid record_id does not fail the whole batch
+                    foreach ($chunk as $item) {
+                        $recId = $item['record_id'] ?? null;
+                        $lead = $recId && isset($leadsByLarkRecordId[$recId]) ? $leadsByLarkRecordId[$recId]['lead'] : null;
+                        if (! $lead) {
+                            continue;
+                        }
+                        $single = $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
+                        if ($single['action'] === 'added' || $single['action'] === 'updated') {
+                            $single['action'] === 'added' ? $added++ : $updated++;
+                            $count++;
+                            $results[] = [
+                                'status' => 'success',
+                                'action' => $single['action'],
+                                'lead_id' => $lead->id,
+                                'company_name' => $lead->company_name,
+                                'lark_record_id' => $single['record_id'],
+                                'reason' => null,
+                            ];
+                        } else {
+                            $errors[] = [
+                                'lead_id' => $lead->id,
+                                'company_name' => $lead->company_name,
+                                'message' => $this->enhanceErrorMessage((string) ($single['reason'] ?? $e->getMessage())),
+                            ];
+                            $skipped++;
+                        }
+                    }
                 }
             }
-            
-            $baseTable->update(['last_push_at' => now()]);
 
+            $baseTable->update(['last_push_at' => now()]);
         } else {
+            if (! $baseTable->allowsPull()) {
+                return response()->json(['success' => false, 'message' => 'Pull is not allowed for this mapping direction.'], 400);
+            }
+
+            // Pre-flight connectivity & permission check before queuing PullLarkBaseJob
+            try {
+                $service->listFields($baseTable->app_token, $baseTable->table_id);
+            } catch (\Throwable $e) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Failed to connect to Lark Base before pull: ' . $this->enhanceErrorMessage($e->getMessage()),
+                ], 502);
+            }
+
             $limit = $request->integer('limit', 3000);
-            
+
             \App\Jobs\PullLarkBaseJob::dispatch($baseTable->id, $limit);
-            
+
             // Return early for pull since it's processed in the background
             return response()->json([
                 'success' => true,

@@ -269,22 +269,29 @@ class PlatformAdminController extends Controller
 
     /**
      * Show single tenant details.
+     * Zero-trust rule: tenant user PII is only exposed if the SaaS admin's
+     * login email is actively registered on that tenant.
      */
-    public function showTenant(int $id): JsonResponse
+    public function showTenant(Request $request, int $id): JsonResponse
     {
-        return TenantContext::withoutTenantScope(function () use ($id) {
+        return TenantContext::withoutTenantScope(function () use ($request, $id) {
             $tenant = Tenant::withCount(['users', 'leads', 'auditLogs'])->findOrFail($id);
+            $currentUser = $request->user();
+            $hasMembership = $currentUser && $currentUser->hasRegisteredEmailInTenant($tenant->id);
 
-            $users = User::withoutGlobalScopes()
-                ->where('tenant_id', $tenant->id)
-                ->with('role:id,name')
-                ->get(['id', 'name', 'email', 'role_id', 'is_active', 'created_at']);
+            $users = $hasMembership
+                ? User::withoutGlobalScopes()
+                    ->where('tenant_id', $tenant->id)
+                    ->with('role:id,name')
+                    ->get(['id', 'name', 'email', 'role_id', 'is_active', 'created_at'])
+                : collect();
 
             return response()->json([
                 'success' => true,
                 'data' => [
                     'tenant' => $tenant,
                     'users' => $users,
+                    'data_access_restricted' => ! $hasMembership,
                 ],
             ]);
         });
@@ -399,7 +406,8 @@ class PlatformAdminController extends Controller
     }
 
     /**
-     * Generate an impersonation access token or scoped payload for Superadmin support.
+     * Generate an impersonation access token ONLY if the SaaS administrator's
+     * login email is actively registered on the target tenant.
      */
     public function impersonate(Request $request, int $id): JsonResponse
     {
@@ -411,16 +419,42 @@ class PlatformAdminController extends Controller
                 return response()->json(['error' => 'forbidden'], 403);
             }
 
-            // Find primary admin of target tenant
+            if (! $currentUser->hasRegisteredEmailInTenant($tenant->id)) {
+                AuditLog::create([
+                    'tenant_id' => $tenant->id,
+                    'user_id' => $currentUser->id,
+                    'action' => 'tenant.impersonate_denied',
+                    'module' => 'platform',
+                    'record_type' => Tenant::class,
+                    'record_id' => $tenant->id,
+                    'status' => 'denied',
+                    'risk_level' => 'high',
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                    'after_value' => [
+                        'reason' => 'Login email not registered on target tenant',
+                        'actor_email' => $currentUser->email,
+                    ],
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'error' => 'tenant_access_denied',
+                    'message' => 'Akses ditolak: Administrator SaaS tidak dapat masuk atau melihat data tenant karena email login tidak terdaftar pada tenant ini.',
+                ], 403);
+            }
+
+            // Only issue token for the matching registered email user on that tenant
             $targetUser = User::withoutGlobalScopes()
                 ->where('tenant_id', $tenant->id)
                 ->where('is_active', true)
+                ->whereRaw('LOWER(TRIM(email)) = ?', [mb_strtolower(trim((string) $currentUser->email))])
                 ->first();
 
             if (! $targetUser) {
                 return response()->json([
                     'error' => 'not_found',
-                    'message' => 'No active user found in this tenant to impersonate.',
+                    'message' => 'No active account matching your login email was found in this tenant.',
                 ], 404);
             }
 
@@ -446,7 +480,7 @@ class PlatformAdminController extends Controller
 
             return response()->json([
                 'success' => true,
-                'message' => "Impersonating {$tenant->name} as {$targetUser->name}",
+                'message' => "Switched to {$tenant->name} as {$targetUser->name}",
                 'data' => [
                     'token' => $token,
                     'user' => [
@@ -1193,24 +1227,31 @@ class PlatformAdminController extends Controller
      */
     public function tenantDeep(Request $request, int $id): JsonResponse
     {
-        return TenantContext::withoutTenantScope(function () use ($id) {
+        return TenantContext::withoutTenantScope(function () use ($request, $id) {
             $tenant = Tenant::with(['plan', 'bankAccounts'])->withCount(['leads', 'users'])->findOrFail($id);
+            $currentUser = $request->user();
+            $hasMembership = $currentUser && $currentUser->hasRegisteredEmailInTenant($tenant->id);
 
-            // Users in this workspace
-            $users = User::where('tenant_id', $tenant->id)
-                ->with('role:id,name,description')
-                ->select('id', 'name', 'email', 'phone', 'role_id', 'is_active', 'created_at', 'updated_at')
-                ->orderBy('id')
-                ->get()
-                ->map(fn ($u) => [
-                    'id' => $u->id,
-                    'name' => $u->name,
-                    'email' => $u->email,
-                    'phone' => $u->phone,
-                    'role_name' => $u->role?->name ?? 'User',
-                    'is_active' => (bool) $u->is_active,
-                    'created_at' => $u->created_at?->toIso8601String(),
-                ]);
+            // Live AI Spend for this tenant's users (aggregate billing metric only)
+            $tenantUserIds = User::where('tenant_id', $tenant->id)->pluck('id')->toArray();
+
+            // Zero-trust rule: only expose individual user PII & tenant audit logs if login email is registered on this tenant
+            $users = $hasMembership
+                ? User::where('tenant_id', $tenant->id)
+                    ->with('role:id,name,description')
+                    ->select('id', 'name', 'email', 'phone', 'role_id', 'is_active', 'created_at', 'updated_at')
+                    ->orderBy('id')
+                    ->get()
+                    ->map(fn ($u) => [
+                        'id' => $u->id,
+                        'name' => $u->name,
+                        'email' => $u->email,
+                        'phone' => $u->phone,
+                        'role_name' => $u->role?->name ?? 'User',
+                        'is_active' => (bool) $u->is_active,
+                        'created_at' => $u->created_at?->toIso8601String(),
+                    ])
+                : collect();
 
             // Quotas from plan or metadata fallback
             $plan = $tenant->plan;
@@ -1220,7 +1261,7 @@ class PlatformAdminController extends Controller
             $aiBudgetCap = $plan?->ai_budget_cap_usd ?? 150.00;
 
             // Live AI Spend for this tenant's users
-            $userIds = $users->pluck('id')->toArray();
+            $userIds = $tenantUserIds;
             $aiSpendUsd = 0.0;
             $aiTokensConsumed = 0;
             if (!empty($userIds)) {
@@ -1244,24 +1285,26 @@ class PlatformAdminController extends Controller
             $tenantOverrides = $tenant->metadata['modules'] ?? [];
             $resolvedModules = array_merge($planModules, $tenantOverrides);
 
-            // Recent audit logs for this tenant
-            $recentLogs = AuditLog::where(function ($q) use ($tenant) {
-                    $q->where('tenant_id', $tenant->id)
-                      ->orWhere(function ($sub) use ($tenant) {
-                          $sub->where('record_type', Tenant::class)->where('record_id', $tenant->id);
-                      });
-                })
-                ->latest('created_at')
-                ->take(15)
-                ->get()
-                ->map(fn ($l) => [
-                    'id' => $l->id,
-                    'action' => $l->action,
-                    'module' => $l->module,
-                    'status' => $l->status,
-                    'ip_address' => $l->ip_address,
-                    'created_at' => $l->created_at?->toIso8601String(),
-                ]);
+            // Recent audit logs for this tenant (hidden if login email is not registered on this tenant)
+            $recentLogs = $hasMembership
+                ? AuditLog::where(function ($q) use ($tenant) {
+                        $q->where('tenant_id', $tenant->id)
+                            ->orWhere(function ($sub) use ($tenant) {
+                                $sub->where('record_type', Tenant::class)->where('record_id', $tenant->id);
+                            });
+                    })
+                    ->latest('created_at')
+                    ->take(15)
+                    ->get()
+                    ->map(fn ($l) => [
+                        'id' => $l->id,
+                        'action' => $l->action,
+                        'module' => $l->module,
+                        'status' => $l->status,
+                        'ip_address' => $l->ip_address,
+                        'created_at' => $l->created_at?->toIso8601String(),
+                    ])
+                : collect();
 
             return response()->json([
                 'success' => true,
@@ -1470,6 +1513,15 @@ class PlatformAdminController extends Controller
      */
     public function exportTenantData(Request $request, int $id): JsonResponse
     {
+        $currentUser = $request->user();
+        if (! $currentUser || ! $currentUser->hasRegisteredEmailInTenant($id)) {
+            return response()->json([
+                'success' => false,
+                'error' => 'tenant_access_denied',
+                'message' => 'Akses ditolak: email login Anda tidak terdaftar pada tenant ini sehingga tidak dapat mengekspor data tenant.',
+            ], 403);
+        }
+
         return TenantContext::withoutTenantScope(function () use ($id) {
             $tenant = Tenant::with(['plan', 'bankAccounts', 'users.role'])->findOrFail($id);
 
@@ -1482,15 +1534,33 @@ class PlatformAdminController extends Controller
     }
 
     /**
-     * Get global platform audit logs.
+     * Get platform audit logs strictly filtered to tenants where the admin's
+     * login email is registered (prevents SaaS admin from inspecting CRM
+     * before/after payloads of unrelated tenants).
      */
     public function platformAuditLogs(Request $request): JsonResponse
     {
         return TenantContext::withoutTenantScope(function () use ($request) {
+            $currentUser = $request->user();
+            $allowedTenantIds = $currentUser ? $currentUser->registeredTenantIds() : [];
+
             $query = AuditLog::with(['user.role', 'tenant'])->latest('created_at');
 
             if ($request->filled('tenant_id') && $request->tenant_id !== 'all') {
-                $query->where('tenant_id', (int) $request->tenant_id);
+                $requestedTenantId = (int) $request->tenant_id;
+                if (! in_array($requestedTenantId, $allowedTenantIds, true)) {
+                    return response()->json([
+                        'success' => false,
+                        'error' => 'tenant_access_denied',
+                        'message' => 'Akses ditolak: email login Anda tidak terdaftar pada tenant yang diminta.',
+                    ], 403);
+                }
+                $query->where('tenant_id', $requestedTenantId);
+            } elseif (! empty($allowedTenantIds)) {
+                $query->whereIn('tenant_id', $allowedTenantIds);
+            } else {
+                // Fail-closed: only platform-level events with no tenant CRM data
+                $query->whereRaw('1 = 0');
             }
 
             if ($request->filled('risk_level') && $request->risk_level !== 'all') {

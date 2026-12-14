@@ -133,4 +133,114 @@ class MultiTenantIsolationTest extends TestCase
                 ],
             ]);
     }
+
+    public function test_saas_superadmin_cannot_access_tenant_data_when_login_email_is_not_registered_on_that_tenant(): void
+    {
+        $tenantA = Tenant::create(['name' => 'SaaS Operator Tenant', 'slug' => 'saas-op', 'status' => 'active']);
+        $tenantB = Tenant::create(['name' => 'External Customer Tenant', 'slug' => 'ext-cust', 'status' => 'active']);
+
+        $superRole = Role::firstOrCreate(['name' => 'super_admin'], ['display_name' => 'Super Admin']);
+
+        $saasAdmin = User::create([
+            'tenant_id' => $tenantA->id,
+            'name' => 'SaaS Platform Admin',
+            'email' => 'saas-only-admin@platform.io',
+            'password' => bcrypt('password123'),
+            'role_id' => $superRole->id,
+            'is_active' => true,
+        ]);
+
+        $tenantBAdmin = User::create([
+            'tenant_id' => $tenantB->id,
+            'name' => 'Customer B Admin',
+            'email' => 'owner@customer-b.co.id',
+            'password' => bcrypt('password123'),
+            'role_id' => $superRole->id,
+            'is_active' => true,
+        ]);
+
+        TenantContext::withTenant($tenantB->id, function () use ($tenantB, $tenantBAdmin) {
+            Lead::withoutEvents(fn () => Lead::create([
+                'tenant_id' => $tenantB->id,
+                'company_name' => 'Confidential Tenant B Deal',
+                'qualification_status' => 'eligible',
+                'owner_id' => $tenantBAdmin->id,
+            ]));
+        });
+
+        $auditB = \App\Models\AuditLog::create([
+            'tenant_id' => $tenantB->id,
+            'user_id' => $tenantBAdmin->id,
+            'action' => 'lead.updated',
+            'module' => 'leads',
+            'status' => 'success',
+        ]);
+
+        // 1. Switching into Tenant B via X-Tenant-ID header MUST be rejected (403)
+        $this->actingAs($saasAdmin, 'sanctum')
+            ->withHeader('X-Tenant-ID', (string) $tenantB->id)
+            ->getJson('/api/leads')
+            ->assertStatus(403);
+
+        $this->flushHeaders();
+
+        // 2. Impersonating Tenant B MUST be rejected (403)
+        $this->actingAs($saasAdmin, 'sanctum')
+            ->postJson("/api/platform/tenants/{$tenantB->id}/impersonate")
+            ->assertStatus(403);
+
+        // 3. Exporting Tenant B data MUST be rejected (403)
+        $this->actingAs($saasAdmin, 'sanctum')
+            ->getJson("/api/platform/tenants/{$tenantB->id}/export")
+            ->assertStatus(403);
+
+        // 4. Platform tenant inspection hides Tenant B user PII & logs
+        $this->actingAs($saasAdmin, 'sanctum')
+            ->getJson("/api/platform/tenants/{$tenantB->id}")
+            ->assertOk()
+            ->assertJsonPath('data.data_access_restricted', true)
+            ->assertJsonCount(0, 'data.users');
+
+        // 5. Audit logs of Tenant B MUST be rejected (403)
+        $this->actingAs($saasAdmin, 'sanctum')
+            ->getJson("/api/audit-logs?tenant_id={$tenantB->id}")
+            ->assertStatus(403);
+
+        $this->actingAs($saasAdmin, 'sanctum')
+            ->getJson("/api/audit-logs/{$auditB->id}")
+            ->assertStatus(403);
+
+        $this->actingAs($saasAdmin, 'sanctum')
+            ->getJson("/api/platform/audit-logs?tenant_id={$tenantB->id}")
+            ->assertStatus(403);
+
+        // 6. SaaS Admin with NULL tenant_id MUST fail-closed (sees 0 leads, never cross-tenant leads)
+        $unassignedAdmin = User::create([
+            'tenant_id' => null,
+            'name' => 'Global SaaS Operator',
+            'email' => 'global-op@platform.io',
+            'password' => bcrypt('password123'),
+            'role_id' => $superRole->id,
+            'is_active' => true,
+        ]);
+
+        $this->actingAs($unassignedAdmin, 'sanctum')
+            ->getJson('/api/leads')
+            ->assertOk()
+            ->assertJsonPath('total', 0);
+
+        // 7. A Superadmin whose login email IS registered on Tenant B CAN access Tenant B's leads & switch/impersonate
+        $this->actingAs($tenantBAdmin, 'sanctum')
+            ->withHeader('X-Tenant-ID', (string) $tenantB->id)
+            ->getJson('/api/leads')
+            ->assertOk()
+            ->assertJsonPath('total', 1);
+
+        $this->flushHeaders();
+
+        $this->actingAs($tenantBAdmin, 'sanctum')
+            ->postJson("/api/platform/tenants/{$tenantB->id}/impersonate")
+            ->assertOk()
+            ->assertJsonPath('data.user.email', 'owner@customer-b.co.id');
+    }
 }

@@ -2,10 +2,13 @@
 
 namespace App\Services\Lark;
 
+use App\Models\FunnelStage;
 use App\Models\LarkBaseRecordMapping;
 use App\Models\LarkBaseTable;
 use App\Models\LarkSync;
 use App\Models\Lead;
+use App\Models\User;
+use App\Support\TenantContext;
 use Exception;
 use Illuminate\Support\Facades\Log;
 
@@ -307,7 +310,8 @@ class LarkBaseService extends LarkService
         string $baseId,
         string $tableId,
         array $payload = [],
-        array $query = []
+        array $query = [],
+        bool $throwOnError = false
     ): ?array {
         try {
             $params = array_merge([
@@ -324,6 +328,10 @@ class LarkBaseService extends LarkService
                 'table_id' => $tableId,
                 'error' => $e->getMessage(),
             ]);
+
+            if ($throwOnError) {
+                throw $e;
+            }
 
             return null;
         }
@@ -391,86 +399,146 @@ class LarkBaseService extends LarkService
             ];
         }
 
-        try {
-            $lead->loadMissing(['industry', 'funnelStage', 'owner', 'presalesOwner', 'csmOwner', 'amOwner', 'contacts', 'activities', 'aiEvaluations', 'confidentialityAssessment']);
+        // Strict multi-tenant isolation: never push a lead belonging to another tenant
+        if ((int) $lead->tenant_id !== (int) $baseTable->tenant_id) {
+            return [
+                'action' => 'skipped',
+                'mapping' => null,
+                'record_id' => null,
+                'reason' => 'Tenant mismatch: lead does not belong to this Lark Base mapping tenant.',
+            ];
+        }
 
-            if (empty($fieldDefinitions)) {
-                try {
-                    $fieldDefinitions = $this->listFields($baseTable->app_token, $baseTable->table_id)['items'] ?? [];
-                } catch (\Exception $e) {
-                    Log::warning('Failed to list Lark Base fields during upsert', ['error' => $e->getMessage()]);
+        return TenantContext::withTenant((int) $baseTable->tenant_id, function () use ($lead, $baseTable, $fieldDefinitions) {
+            try {
+                $lead->loadMissing([
+                    'industry', 'funnelStage',
+                    'owner.larkSsoUser', 'presalesOwner.larkSsoUser', 'csmOwner.larkSsoUser', 'amOwner.larkSsoUser',
+                    'contacts', 'activities', 'aiEvaluations', 'confidentialityAssessment',
+                ]);
+
+                if (empty($fieldDefinitions)) {
+                    try {
+                        $fieldDefinitions = $this->listFields($baseTable->app_token, $baseTable->table_id)['items'] ?? [];
+                    } catch (\Exception $e) {
+                        Log::warning('Failed to list Lark Base fields during upsert', ['error' => $e->getMessage()]);
+                    }
                 }
-            }
 
-            $fields = self::mapLeadToBaseFields(
-                $lead,
-                $baseTable->field_mapping ?: self::DEFAULT_LEAD_FIELD_MAPPING,
-                $fieldDefinitions
-            );
-            $mapping = LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
-                ->where('leadsy_entity_type', 'lead')
-                ->where('leadsy_entity_id', (string) $lead->id)
-                ->first();
-                
-            $recordId = $mapping ? $mapping->lark_record_id : $lead->external_id;
+                $fields = self::mapLeadToBaseFields(
+                    $lead,
+                    $baseTable->field_mapping ?: self::DEFAULT_LEAD_FIELD_MAPPING,
+                    $fieldDefinitions
+                );
+                $mapping = LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
+                    ->where('leadsy_entity_type', 'lead')
+                    ->where('leadsy_entity_id', (string) $lead->id)
+                    ->first();
 
-            if ($recordId) {
-                $this->updateRecord($baseTable->app_token, $baseTable->table_id, $recordId, $fields);
-                $action = 'updated';
+                // Only reuse $lead->external_id if it actually belongs to THIS Lark Base table
+                $sameTableExternalId = ($lead->lark_base_id === $baseTable->app_token && $lead->lark_table_id === $baseTable->table_id)
+                    ? $lead->external_id
+                    : null;
+                $recordId = $mapping ? $mapping->lark_record_id : $sameTableExternalId;
 
-                if (!$mapping) {
+                if ($recordId) {
+                    try {
+                        $this->updateRecord($baseTable->app_token, $baseTable->table_id, $recordId, $fields);
+                        $action = 'updated';
+
+                        if (! $mapping) {
+                            $mapping = LarkBaseRecordMapping::create([
+                                'tenant_id' => $baseTable->tenant_id,
+                                'lark_base_table_id' => $baseTable->id,
+                                'leadsy_entity_type' => 'lead',
+                                'leadsy_entity_id' => (string) $lead->id,
+                                'lark_record_id' => $recordId,
+                            ]);
+                        }
+                    } catch (\Exception $updateErr) {
+                        $errMsg = strtolower($updateErr->getMessage());
+                        $recordMissing = str_contains($errMsg, 'recordidnotfound')
+                            || str_contains($errMsg, 'notexist')
+                            || str_contains($errMsg, 'not found');
+
+                        if (! $recordMissing) {
+                            throw $updateErr;
+                        }
+
+                        // Record was deleted in Lark Base — recreate cleanly and update mapping
+                        $sync = $this->createRecord($baseTable->app_token, $baseTable->table_id, $fields, 'lead', (string) $lead->id);
+                        $action = 'added';
+
+                        if ($mapping) {
+                            $mapping->update(['lark_record_id' => $sync->lark_entity_id]);
+                        } else {
+                            $mapping = LarkBaseRecordMapping::create([
+                                'tenant_id' => $baseTable->tenant_id,
+                                'lark_base_table_id' => $baseTable->id,
+                                'leadsy_entity_type' => 'lead',
+                                'leadsy_entity_id' => (string) $lead->id,
+                                'lark_record_id' => $sync->lark_entity_id,
+                            ]);
+                        }
+
+                        Lead::withoutEvents(function () use ($lead, $sync, $baseTable) {
+                            $lead->update([
+                                'external_id' => $sync->lark_entity_id,
+                                'lark_base_id' => $baseTable->app_token,
+                                'lark_table_id' => $baseTable->table_id,
+                            ]);
+                        });
+                    }
+                } else {
+                    $sync = $this->createRecord($baseTable->app_token, $baseTable->table_id, $fields, 'lead', (string) $lead->id);
+                    $action = 'added';
+
                     $mapping = LarkBaseRecordMapping::create([
                         'tenant_id' => $baseTable->tenant_id,
                         'lark_base_table_id' => $baseTable->id,
                         'leadsy_entity_type' => 'lead',
                         'leadsy_entity_id' => (string) $lead->id,
-                        'lark_record_id' => $recordId,
+                        'lark_record_id' => $sync->lark_entity_id,
                     ]);
+
+                    Lead::withoutEvents(function () use ($lead, $sync, $baseTable) {
+                        $lead->update([
+                            'external_id' => $sync->lark_entity_id,
+                            'lark_base_id' => $baseTable->app_token,
+                            'lark_table_id' => $baseTable->table_id,
+                        ]);
+                    });
                 }
-            } else {
-                $sync = $this->createRecord($baseTable->app_token, $baseTable->table_id, $fields, 'lead', (string) $lead->id);
-                $action = 'added';
 
-                $mapping = LarkBaseRecordMapping::create([
-                    'tenant_id' => $baseTable->tenant_id,
-                    'lark_base_table_id' => $baseTable->id,
-                    'leadsy_entity_type' => 'lead',
-                    'leadsy_entity_id' => (string) $lead->id,
-                    'lark_record_id' => $sync->lark_entity_id,
+                $mapping->update([
+                    'last_leadsy_updated_at' => now(),
+                    'last_sync_source' => 'leadsy',
                 ]);
-                
-                Lead::withoutEvents(function() use ($lead, $sync) {
-                    $lead->update(['external_id' => $sync->lark_entity_id]);
-                });
+
+                $baseTable->update(['last_push_at' => now()]);
+
+                return [
+                    'action' => $action,
+                    'mapping' => $mapping,
+                    'record_id' => $mapping->lark_record_id,
+                    'reason' => null,
+                    'payload' => $fields,
+                ];
+            } catch (\Exception $e) {
+                Log::error('Failed to push lead to Lark', [
+                    'lead_id' => $lead->id,
+                    'error' => $e->getMessage(),
+                ]);
+
+                return [
+                    'action' => 'failed',
+                    'mapping' => null,
+                    'record_id' => null,
+                    'reason' => 'Push failed: ' . $e->getMessage(),
+                    'payload' => $fields ?? [],
+                ];
             }
-
-            $mapping->update([
-                'last_leadsy_updated_at' => now(),
-                'last_sync_source' => 'leadsy',
-            ]);
-
-            $baseTable->update(['last_push_at' => now()]);
-
-            return [
-                'action' => $action,
-                'mapping' => $mapping,
-                'record_id' => $mapping->lark_record_id,
-                'reason' => null,
-                'payload' => $fields,
-            ];
-        } catch (\Exception $e) {
-            Log::error('Failed to push lead to Lark', [
-                'lead_id' => $lead->id,
-                'error' => $e->getMessage()
-            ]);
-            return [
-                'action' => 'failed',
-                'mapping' => null,
-                'record_id' => null,
-                'reason' => 'Push failed: ' . $e->getMessage(),
-                'payload' => $fields ?? [],
-            ];
-        }
+        });
     }
 
     public function syncRecordToLead(LarkBaseTable $baseTable, string $recordId, ?array $record = null): ?Lead
@@ -478,7 +546,7 @@ class LarkBaseService extends LarkService
         return $this->syncRecordToLeadWithResult($baseTable, $recordId, $record)['lead'];
     }
 
-    public function syncRecordToLeadWithResult(LarkBaseTable $baseTable, string $recordId, ?array $record = null): array
+    public function syncRecordToLeadWithResult(LarkBaseTable $baseTable, string $recordId, ?array $record = null, bool $pushBackLeadsyId = true): array
     {
         if (! $baseTable->allowsPull()) {
             return [
@@ -489,243 +557,336 @@ class LarkBaseService extends LarkService
             ];
         }
 
-        try {
-            $record ??= $this->getRecord($baseTable->app_token, $baseTable->table_id, $recordId);
-            $fields = $record['fields'] ?? [];
-            $fields['Record ID'] = $record['record_id'] ?? $recordId;
-            $attributes = self::mapBaseFieldsToLead($fields, $baseTable->field_mapping ?: self::DEFAULT_LEAD_FIELD_MAPPING);
-            $originalLeadsyId = $attributes['leadsy_id'] ?? null;
+        return TenantContext::withTenant((int) $baseTable->tenant_id, function () use ($baseTable, $recordId, $record, $pushBackLeadsyId) {
+            try {
+                $record ??= $this->getRecord($baseTable->app_token, $baseTable->table_id, $recordId);
+                $fields = $record['fields'] ?? [];
+                $fields['Record ID'] = $record['record_id'] ?? $recordId;
+                $attributes = self::mapBaseFieldsToLead($fields, $baseTable->field_mapping ?: self::DEFAULT_LEAD_FIELD_MAPPING);
+                $originalLeadsyId = $attributes['leadsy_id'] ?? null;
 
-            if (($attributes['company_name'] ?? '') === '') {
-                Log::warning('Skipping Lark Base record without company name', [
-                    'base_table_id' => $baseTable->id,
-                    'record_id' => $recordId,
-                ]);
+                if (trim((string) ($attributes['company_name'] ?? '')) === '') {
+                    Log::warning('Skipping Lark Base record without company name', [
+                        'base_table_id' => $baseTable->id,
+                        'record_id' => $recordId,
+                    ]);
 
-                return [
-                    'action' => 'skipped',
-                    'lead' => null,
-                    'lead_id' => null,
-                    'reason' => 'Lark Base record does not contain a mapped company name.',
-                ];
-            }
-
-            $mapping = LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
-                ->where('lark_record_id', $recordId)
-                ->first();
-
-            $lead = $mapping
-                ? Lead::where('tenant_id', $baseTable->tenant_id)->find($mapping->leadsy_entity_id)
-                : null;
-
-            if (! $lead && !empty($attributes['leadsy_id'])) {
-                $lead = Lead::where('tenant_id', $baseTable->tenant_id)->find($attributes['leadsy_id']);
-            }
-            
-            if (! $lead && !empty($attributes['external_id'])) {
-                $lead = Lead::where('tenant_id', $baseTable->tenant_id)
-                    ->where('external_id', $attributes['external_id'])
-                    ->first();
-            }
-
-            if (! $lead) {
-                $lead = Lead::where('tenant_id', $baseTable->tenant_id)
-                    ->where('external_id', $recordId)
-                    ->first();
-            }
-
-            $contactName = $attributes['contact_name'] ?? null;
-            $contactPhone = $attributes['contact_phone'] ?? null;
-
-            if (! $lead) {
-                $lead = Lead::where('tenant_id', $baseTable->tenant_id)
-                    ->where(function ($query) use ($attributes, $contactName, $contactPhone) {
-                        $hasCondition = false;
-
-                        if (!empty($attributes['brand'])) {
-                            $brandLower = mb_strtolower(trim($attributes['brand']));
-                            $query->orWhereRaw('LOWER(TRIM(brand)) = ?', [$brandLower]);
-                            $hasCondition = true;
-                        }
-
-                        if (!empty($attributes['company_name'])) {
-                            $nameLower = mb_strtolower(trim($attributes['company_name']));
-                            $query->orWhereRaw('LOWER(TRIM(company_name)) = ?', [$nameLower]);
-                            $hasCondition = true;
-                        }
-
-                        if (!empty($attributes['phone'])) {
-                            $query->orWhere('phone', trim($attributes['phone']));
-                            $hasCondition = true;
-                        }
-
-                        if (!empty($contactName) || !empty($contactPhone)) {
-                            $query->orWhereHas('contacts', function ($contactQuery) use ($contactName, $contactPhone) {
-                                if (!empty($contactName)) {
-                                    $cNameLower = mb_strtolower(trim($contactName));
-                                    $contactQuery->whereRaw('LOWER(TRIM(name)) = ?', [$cNameLower]);
-                                }
-                                if (!empty($contactPhone)) {
-                                    $contactQuery->where('phone', trim($contactPhone));
-                                }
-                            });
-                            $hasCondition = true;
-                        }
-
-                        if (!$hasCondition) {
-                            $query->whereRaw('1 = 0');
-                        }
-                    })
-                    ->first();
-            }
-            
-            
-            $action = $lead ? 'updated' : 'added';
-            $wasModified = false;
-
-            unset($attributes['leadsy_id'], $attributes['funnel_stage'], $attributes['owner'], $attributes['contact_name'], $attributes['contact_phone']);
-
-            if ($lead) {
-                // Check if this lead is already mapped to a DIFFERENT Lark record in this table.
-                $existingMapping = LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
-                    ->where('leadsy_entity_type', 'lead')
-                    ->where('leadsy_entity_id', (string) $lead->id)
-                    ->first();
-
-                if ($existingMapping && $existingMapping->lark_record_id !== $recordId) {
                     return [
-                        'action' => 'failed',
-                        'lead' => $lead,
-                        'lead_id' => $lead->id,
-                        'reason' => "Duplicate mapping: Duplicate Lead detected. This Leadsy Lead (ID: {$lead->id}) is already linked to another Lark Record ({$existingMapping->lark_record_id}). Resolve the duplicate in Lark Base.",
+                        'action' => 'skipped',
+                        'lead' => null,
+                        'lead_id' => null,
+                        'reason' => 'Lark Base record does not contain a mapped company name.',
                     ];
                 }
 
-                $attributes['external_id'] = $recordId;
-                $attributes['lark_base_id'] = $baseTable->app_token;
-                $attributes['lark_table_id'] = $baseTable->table_id;
-                Lead::withoutEvents(fn () => $lead->update($attributes));
-                $wasModified = $lead->wasChanged();
+                $mapping = LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
+                    ->where('lark_record_id', $recordId)
+                    ->first();
 
-                [$sourceType, $channelType] = self::resolveMappingSourceAndChannel($baseTable);
+                $lead = $mapping
+                    ? Lead::where('tenant_id', $baseTable->tenant_id)->find($mapping->leadsy_entity_id)
+                    : null;
 
-                \App\Models\LeadSource::updateOrCreate([
-                    'lead_id' => $lead->id,
-                    'source_type' => $sourceType->slug,
-                    'lark_app_token' => $baseTable->app_token,
-                    'lark_table_id' => $baseTable->table_id,
-                ], [
-                    'channel_type_id' => $channelType?->id,
-                    'confidence' => 'high',
-                    'last_verified_at' => now(),
-                ]);
-            } else {
-                $lead = Lead::withoutEvents(fn () => Lead::create(array_merge($attributes, [
-                    'tenant_id' => $baseTable->tenant_id,
-                    'qualification_status' => $attributes['qualification_status'] ?? 'pending',
-                    'duplicate_status' => 'new',
-                    'ai_mode' => 'manual',
-                    'external_id' => $recordId,
-                    'lark_base_id' => $baseTable->app_token,
-                    'lark_table_id' => $baseTable->table_id,
-                ])));
-
-                [$sourceType, $channelType] = self::resolveMappingSourceAndChannel($baseTable);
-
-                \App\Models\LeadSource::updateOrCreate([
-                    'lead_id' => $lead->id,
-                    'source_type' => $sourceType->slug,
-                    'lark_app_token' => $baseTable->app_token,
-                    'lark_table_id' => $baseTable->table_id,
-                ], [
-                    'channel_type_id' => $channelType?->id,
-                    'confidence' => 'high',
-                    'last_verified_at' => now(),
-                ]);
-            }
-
-            if ($contactName || $contactPhone) {
-                $contactAttributes = [];
-                if ($contactPhone) {
-                    $contactPhone = substr(trim($contactPhone), 0, 30);
-                    $contactAttributes['phone'] = $contactPhone;
+                // Validate leadsy_id is a strict positive integer before querying Postgres bigint column
+                if (! $lead && ! empty($attributes['leadsy_id'])) {
+                    $rawLeadsyId = trim((string) $attributes['leadsy_id']);
+                    if (ctype_digit($rawLeadsyId) && (int) $rawLeadsyId > 0) {
+                        $lead = Lead::where('tenant_id', $baseTable->tenant_id)->find((int) $rawLeadsyId);
+                    }
                 }
-                if ($contactName) {
-                    $contactName = substr(trim($contactName), 0, 255);
-                    $contactAttributes['name'] = $contactName;
-                    $lead->contacts()->updateOrCreate(
-                        ['name' => $contactName],
-                        $contactAttributes
-                    );
-                } elseif ($contactPhone) {
-                    $contactAttributes['name'] = 'Contact (' . $contactPhone . ')';
-                    $lead->contacts()->updateOrCreate(
-                        ['phone' => $contactPhone],
-                        $contactAttributes
-                    );
+
+                if (! $lead && ! empty($attributes['external_id'])) {
+                    $lead = Lead::where('tenant_id', $baseTable->tenant_id)
+                        ->where('external_id', trim((string) $attributes['external_id']))
+                        ->first();
                 }
-            }
 
-            LarkBaseRecordMapping::updateOrCreate(
-                [
-                    'lark_base_table_id' => $baseTable->id,
-                    'lark_record_id' => $recordId,
-                ],
-                [
-                    'tenant_id' => $baseTable->tenant_id,
-                    'leadsy_entity_type' => 'lead',
-                    'leadsy_entity_id' => (string) $lead->id,
-                    'last_lark_updated_at' => now(),
-                    'last_sync_source' => 'lark',
-                ]
-            );
+                if (! $lead) {
+                    $lead = Lead::where('tenant_id', $baseTable->tenant_id)
+                        ->where('external_id', $recordId)
+                        ->first();
+                }
 
-            $baseTable->update(['last_pull_at' => now()]);
+                $contactName = $attributes['contact_name'] ?? null;
+                $contactPhone = $attributes['contact_phone'] ?? null;
+                $funnelStageName = $attributes['funnel_stage'] ?? null;
+                $ownerRef = $attributes['owner'] ?? null;
+                $presalesOwnerRef = $attributes['presales_owner'] ?? null;
+                $amOwnerRef = $attributes['am_owner'] ?? null;
+                $csmOwnerRef = $attributes['csm_owner'] ?? null;
 
-            $mapping = $baseTable->field_mapping ?: self::DEFAULT_LEAD_FIELD_MAPPING;
-            if (!empty($mapping['leadsy_id']) && (empty($originalLeadsyId) || $originalLeadsyId != $lead->id)) {
-                try {
-                    $this->updateRecord($baseTable->app_token, $baseTable->table_id, $recordId, [
-                        $mapping['leadsy_id'] => (string) $lead->id,
-                    ]);
-                } catch (\Exception $e) {
-                    Log::warning('Failed to push leadsy_id feedback to Lark Base', [
-                        'record_id' => $recordId,
+                if (! $lead) {
+                    $lead = Lead::where('tenant_id', $baseTable->tenant_id)
+                        ->where(function ($query) use ($attributes, $contactName, $contactPhone) {
+                            $hasCondition = false;
+
+                            if (! empty($attributes['brand'])) {
+                                $brandLower = mb_strtolower(trim((string) $attributes['brand']));
+                                $query->orWhereRaw('LOWER(TRIM(brand)) = ?', [$brandLower]);
+                                $hasCondition = true;
+                            }
+
+                            if (! empty($attributes['company_name'])) {
+                                $nameLower = mb_strtolower(trim((string) $attributes['company_name']));
+                                $query->orWhereRaw('LOWER(TRIM(company_name)) = ?', [$nameLower]);
+                                $hasCondition = true;
+                            }
+
+                            if (! empty($attributes['phone'])) {
+                                $query->orWhere('phone', trim((string) $attributes['phone']));
+                                $hasCondition = true;
+                            }
+
+                            if (! empty($contactName) || ! empty($contactPhone)) {
+                                $query->orWhereHas('contacts', function ($contactQuery) use ($contactName, $contactPhone) {
+                                    if (! empty($contactName)) {
+                                        $cNameLower = mb_strtolower(trim((string) $contactName));
+                                        $contactQuery->whereRaw('LOWER(TRIM(name)) = ?', [$cNameLower]);
+                                    }
+                                    if (! empty($contactPhone)) {
+                                        $contactQuery->where('phone', trim((string) $contactPhone));
+                                    }
+                                });
+                                $hasCondition = true;
+                            }
+
+                            if (! $hasCondition) {
+                                $query->whereRaw('1 = 0');
+                            }
+                        })
+                        ->first();
+                }
+
+                $action = $lead ? 'updated' : 'added';
+                $wasModified = false;
+
+                unset(
+                    $attributes['leadsy_id'],
+                    $attributes['funnel_stage'],
+                    $attributes['owner'],
+                    $attributes['presales_owner'],
+                    $attributes['am_owner'],
+                    $attributes['csm_owner'],
+                    $attributes['contact_name'],
+                    $attributes['contact_phone']
+                );
+
+                // Sanitize lead_score to integer 0..100 or drop invalid values
+                if (array_key_exists('lead_score', $attributes)) {
+                    if ($attributes['lead_score'] === null || $attributes['lead_score'] === '' || ! is_numeric($attributes['lead_score'])) {
+                        unset($attributes['lead_score']);
+                    } else {
+                        $attributes['lead_score'] = max(0, min(100, (int) round((float) $attributes['lead_score'])));
+                    }
+                }
+
+                // Resolve Funnel Stage by name (case-insensitive)
+                if (! empty($funnelStageName)) {
+                    $stageLower = mb_strtolower(trim((string) $funnelStageName));
+                    $stage = FunnelStage::where('is_active', true)
+                        ->whereRaw('LOWER(TRIM(name)) = ?', [$stageLower])
+                        ->first();
+                    if ($stage) {
+                        $attributes['funnel_stage_id'] = $stage->id;
+                    }
+                }
+
+                // Resolve Owners STRICTLY within $baseTable->tenant_id (prevents cross-tenant assignment)
+                foreach ([
+                    'owner_id' => $ownerRef,
+                    'presales_owner_id' => $presalesOwnerRef,
+                    'am_owner_id' => $amOwnerRef,
+                    'csm_owner_id' => $csmOwnerRef,
+                ] as $column => $ref) {
+                    $resolvedUserId = self::resolveTenantUserId((int) $baseTable->tenant_id, $ref);
+                    if ($resolvedUserId !== null) {
+                        $attributes[$column] = $resolvedUserId;
+                    }
+                }
+
+                // Drop null/empty values on update so empty Lark cells do not wipe existing Leadsy data
+                $cleanAttributes = array_filter($attributes, fn ($v) => $v !== null && $v !== '');
+
+                if ($lead) {
+                    // Check if this lead is already mapped to a DIFFERENT Lark record in this table.
+                    $existingMapping = LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
+                        ->where('leadsy_entity_type', 'lead')
+                        ->where('leadsy_entity_id', (string) $lead->id)
+                        ->first();
+
+                    if ($existingMapping && $existingMapping->lark_record_id !== $recordId) {
+                        return [
+                            'action' => 'failed',
+                            'lead' => $lead,
+                            'lead_id' => $lead->id,
+                            'reason' => "Duplicate mapping: Duplicate Lead detected. This Leadsy Lead (ID: {$lead->id}) is already linked to another Lark Record ({$existingMapping->lark_record_id}). Resolve the duplicate in Lark Base.",
+                        ];
+                    }
+
+                    $cleanAttributes['external_id'] = $recordId;
+                    $cleanAttributes['lark_base_id'] = $baseTable->app_token;
+                    $cleanAttributes['lark_table_id'] = $baseTable->table_id;
+                    Lead::withoutEvents(fn () => $lead->update($cleanAttributes));
+                    $wasModified = $lead->wasChanged();
+
+                    [$sourceType, $channelType] = self::resolveMappingSourceAndChannel($baseTable);
+
+                    \App\Models\LeadSource::updateOrCreate([
                         'lead_id' => $lead->id,
-                        'error' => $e->getMessage(),
+                        'source_type' => $sourceType->slug,
+                        'lark_app_token' => $baseTable->app_token,
+                        'lark_table_id' => $baseTable->table_id,
+                    ], [
+                        'tenant_id' => $baseTable->tenant_id,
+                        'channel_type_id' => $channelType?->id,
+                        'confidence' => 'high',
+                        'last_verified_at' => now(),
+                    ]);
+                } else {
+                    $lead = Lead::withoutEvents(fn () => Lead::create(array_merge($cleanAttributes, [
+                        'tenant_id' => $baseTable->tenant_id,
+                        'qualification_status' => $cleanAttributes['qualification_status'] ?? 'pending',
+                        'duplicate_status' => 'new',
+                        'ai_mode' => 'manual',
+                        'external_id' => $recordId,
+                        'lark_base_id' => $baseTable->app_token,
+                        'lark_table_id' => $baseTable->table_id,
+                    ])));
+
+                    [$sourceType, $channelType] = self::resolveMappingSourceAndChannel($baseTable);
+
+                    \App\Models\LeadSource::updateOrCreate([
+                        'lead_id' => $lead->id,
+                        'source_type' => $sourceType->slug,
+                        'lark_app_token' => $baseTable->app_token,
+                        'lark_table_id' => $baseTable->table_id,
+                    ], [
+                        'tenant_id' => $baseTable->tenant_id,
+                        'channel_type_id' => $channelType?->id,
+                        'confidence' => 'high',
+                        'last_verified_at' => now(),
                     ]);
                 }
+
+                if ($contactName || $contactPhone) {
+                    $contactAttributes = [];
+                    if ($contactPhone) {
+                        $contactPhone = substr(trim((string) $contactPhone), 0, 30);
+                        $contactAttributes['phone'] = $contactPhone;
+                    }
+                    if ($contactName) {
+                        $contactName = substr(trim((string) $contactName), 0, 255);
+                        $contactAttributes['name'] = $contactName;
+                        $lead->contacts()->updateOrCreate(
+                            ['name' => $contactName],
+                            $contactAttributes
+                        );
+                    } elseif ($contactPhone) {
+                        $contactAttributes['name'] = 'Contact (' . $contactPhone . ')';
+                        $lead->contacts()->updateOrCreate(
+                            ['phone' => $contactPhone],
+                            $contactAttributes
+                        );
+                    }
+                }
+
+                LarkBaseRecordMapping::updateOrCreate(
+                    [
+                        'lark_base_table_id' => $baseTable->id,
+                        'lark_record_id' => $recordId,
+                    ],
+                    [
+                        'tenant_id' => $baseTable->tenant_id,
+                        'leadsy_entity_type' => 'lead',
+                        'leadsy_entity_id' => (string) $lead->id,
+                        'last_lark_updated_at' => now(),
+                        'last_sync_source' => 'lark',
+                    ]
+                );
+
+                $baseTable->update(['last_pull_at' => now()]);
+
+                $fieldMap = $baseTable->field_mapping ?: self::DEFAULT_LEAD_FIELD_MAPPING;
+                $needsLeadsyIdWriteback = ! empty($fieldMap['leadsy_id'])
+                    && $baseTable->allowsPush()
+                    && (empty($originalLeadsyId) || (string) $originalLeadsyId !== (string) $lead->id);
+
+                if ($pushBackLeadsyId && $needsLeadsyIdWriteback) {
+                    try {
+                        $this->updateRecord($baseTable->app_token, $baseTable->table_id, $recordId, [
+                            $fieldMap['leadsy_id'] => (string) $lead->id,
+                        ]);
+                    } catch (\Exception $e) {
+                        Log::warning('Failed to push leadsy_id feedback to Lark Base', [
+                            'record_id' => $recordId,
+                            'lead_id' => $lead->id,
+                            'error' => $e->getMessage(),
+                        ]);
+                    }
+                }
+
+                if ($action === 'added' || $wasModified) {
+                    app(\App\Services\Enrichment\LeadEnrichmentTriggerService::class)->trigger($lead, 'lark_sync');
+                }
+
+                return [
+                    'action' => $action,
+                    'lead' => $lead,
+                    'lead_id' => $lead->id,
+                    'reason' => null,
+                    'needs_leadsy_id_writeback' => $needsLeadsyIdWriteback,
+                    'leadsy_id_field' => $fieldMap['leadsy_id'] ?? null,
+                ];
+            } catch (\Exception $e) {
+                Log::error('Failed to pull Lark record to lead', [
+                    'record_id' => $recordId,
+                    'error' => $e->getMessage(),
+                ]);
+
+                $reason = $e->getMessage();
+                if (str_contains($reason, 'duplicate key value violates unique constraint')) {
+                    $reason = 'Database duplicate constraint violated: ' . preg_replace('/.*DETAIL:\s*/', '', $reason);
+                }
+
+                return [
+                    'action' => 'failed',
+                    'lead' => null,
+                    'lead_id' => null,
+                    'reason' => 'Pull failed: ' . $reason,
+                ];
             }
+        });
+    }
 
-            if ($action === 'added' || $wasModified) {
-                app(\App\Services\Enrichment\LeadEnrichmentTriggerService::class)->trigger($lead, 'lark_sync');
-            }
-
-            return [
-                'action' => $action,
-                'lead' => $lead,
-                'lead_id' => $lead->id,
-                'reason' => null,
-            ];
-        } catch (\Exception $e) {
-            Log::error('Failed to pull Lark record to lead', [
-                'record_id' => $recordId,
-                'error' => $e->getMessage()
-            ]);
-
-            // Attempt to provide a cleaner message for common database constraints
-            $reason = $e->getMessage();
-            if (str_contains($reason, 'duplicate key value violates unique constraint')) {
-                $reason = "Database duplicate constraint violated: " . preg_replace('/.*DETAIL:\s*/', '', $reason);
-            }
-
-            return [
-                'action' => 'failed',
-                'lead' => null,
-                'lead_id' => null,
-                'reason' => 'Pull failed: ' . $reason,
-            ];
+    /**
+     * Resolve a Lark user reference (name or email) strictly inside the given tenant.
+     */
+    private static function resolveTenantUserId(int $tenantId, mixed $ref): ?int
+    {
+        if (! is_scalar($ref)) {
+            return null;
         }
+        $value = trim((string) $ref);
+        if ($value === '') {
+            return null;
+        }
+
+        // If multi-person string ("Alice, Bob"), take the primary (first) person
+        if (str_contains($value, ',')) {
+            $value = trim(explode(',', $value)[0]);
+        }
+
+        $lower = mb_strtolower($value);
+
+        $user = User::where('tenant_id', $tenantId)
+            ->where('is_active', true)
+            ->where(function ($q) use ($lower) {
+                $q->whereRaw('LOWER(TRIM(email)) = ?', [$lower])
+                    ->orWhereRaw('LOWER(TRIM(name)) = ?', [$lower]);
+            })
+            ->first(['id']);
+
+        return $user?->id;
     }
 
     public function getRecord(string $baseId, string $tableId, string $recordId): array
@@ -744,11 +905,12 @@ class LarkBaseService extends LarkService
             'leadsy_id' => (string) $lead->id,
             'external_id' => $lead->external_id,
             'company_name' => $lead->company_name,
+            'brand' => $lead->brand,
             'website' => $lead->website,
             'email' => $lead->email,
             'phone' => $lead->phone,
             'address' => $lead->address,
-            'business_category' => $lead->business_category,
+            'business_category' => $lead->business_category ?: $lead->businessCategory?->name,
             'lead_score' => $lead->lead_score,
             'qualification_status' => $lead->qualification_status,
             'funnel_stage' => $lead->funnelStage?->name,
@@ -771,10 +933,17 @@ class LarkBaseService extends LarkService
             'eligibility_reason' => $latestAiEvaluation?->eligibility_reason,
             'presales_analysis' => $latestAiEvaluation?->presales_analysis,
             'presales_recommendation' => $latestAiEvaluation?->presales_recommendation,
+            'general_meeting_summary' => self::stringifyMeetingSummaryForBase($lead->general_meeting_summary),
+            'discovery_meeting_summary' => self::stringifyMeetingSummaryForBase($lead->discovery_meeting_summary),
+            'demo_meeting_summary' => self::stringifyMeetingSummaryForBase($lead->demo_meeting_summary),
+            'follow_up_meeting_summary' => self::stringifyMeetingSummaryForBase($lead->follow_up_meeting_summary),
+            'proposal_discussion_summary' => self::stringifyMeetingSummaryForBase($lead->proposal_discussion_summary),
+            'closing_discussion_summary' => self::stringifyMeetingSummaryForBase($lead->closing_discussion_summary),
+            'handover_to_csm_summary' => self::stringifyMeetingSummaryForBase($lead->handover_to_csm_summary),
         ];
 
         return collect($fieldMapping)
-            ->filter(fn ($larkField) => !empty($larkField) && strcasecmp($larkField, 'Record ID') !== 0)
+            ->filter(fn ($larkField) => !empty($larkField) && strcasecmp((string) $larkField, 'Record ID') !== 0)
             ->mapWithKeys(fn ($larkField, $leadsyField) => [$larkField => $values[$leadsyField] ?? null])
             ->map(fn ($value, string $larkField) => self::normalizeLeadValueForBaseField(
                 $value,
@@ -783,6 +952,37 @@ class LarkBaseService extends LarkService
             ))
             ->filter(fn ($value): bool => $value !== null)
             ->all();
+    }
+
+    private static function stringifyMeetingSummaryForBase(mixed $summary): ?string
+    {
+        if (empty($summary)) {
+            return null;
+        }
+        if (is_string($summary)) {
+            return trim($summary) !== '' ? trim($summary) : null;
+        }
+        if (is_array($summary)) {
+            $parts = [];
+            foreach (['executive_summary', 'summary', 'overview', 'key_points', 'action_items'] as $key) {
+                if (empty($summary[$key])) {
+                    continue;
+                }
+                $val = $summary[$key];
+                if (is_string($val)) {
+                    $parts[] = trim($val);
+                } elseif (is_array($val)) {
+                    $flat = array_filter(array_map(fn ($item) => is_scalar($item) ? trim((string) $item) : (is_array($item) ? trim((string) ($item['text'] ?? $item['task'] ?? $item['title'] ?? '')) : ''), $val));
+                    if (! empty($flat)) {
+                        $parts[] = implode('; ', $flat);
+                    }
+                }
+            }
+
+            return ! empty($parts) ? implode("\n", $parts) : self::stringifyBaseScalar($summary);
+        }
+
+        return self::stringifyBaseScalar($summary);
     }
 
     private static function findBaseFieldDefinition(string $larkField, array $fieldDefinitions): ?array
@@ -802,7 +1002,7 @@ class LarkBaseService extends LarkService
 
     private static function normalizeLeadValueForBaseField($value, ?array $fieldDefinition, bool $hasFieldDefinitions = false)
     {
-        if ($value === null || $value === '') {
+        if ($value === null || $value === '' || $value === []) {
             return null;
         }
 
@@ -814,10 +1014,24 @@ class LarkBaseService extends LarkService
         $type = (int) ($fieldDefinition['type'] ?? 1);
         $uiType = (string) ($fieldDefinition['ui_type'] ?? '');
 
+        // Skip read-only / system-computed Lark Bitable fields (Lookup, Formula, CreatedTime, ModifiedTime, CreatedUser, ModifiedUser, AutoNumber)
+        if (in_array($type, [19, 20, 1001, 1002, 1003, 1004, 1005], true)
+            || in_array($uiType, ['Formula', 'Lookup', 'CreatedTime', 'ModifiedTime', 'CreatedUser', 'ModifiedUser', 'AutoNumber'], true)) {
+            return null;
+        }
+
         if ($type === 11 || $uiType === 'User') {
             if ($value instanceof \App\Models\User) {
-                return [['email' => $value->email]];
+                $larkUserId = $value->larkSsoUser?->lark_user_id;
+                if (! empty($larkUserId)) {
+                    return [['id' => (string) $larkUserId]];
+                }
+
+                // Skip Person field if user is not linked to a Lark user ID (avoids UserFieldConvFail on email)
+                return null;
             }
+
+            return null;
         }
 
         if ($value instanceof \App\Models\User) {
@@ -825,20 +1039,26 @@ class LarkBaseService extends LarkService
         }
 
         if (is_bool($value)) {
-            return $value ? 'Yes' : 'No';
+            return $type === 7 ? $value : ($value ? 'Yes' : 'No');
         }
 
         if ($type === 2) {
             return is_numeric($value) ? (float) $value : null;
         }
 
-        if ($type === 3) { // Single Select
-            return ['name' => self::stringifyBaseScalar($value)];
+        if ($type === 3 || $uiType === 'SingleSelect') {
+            // Lark Bitable Open API v1 requires a plain string for Single Select
+            $str = trim(self::stringifyBaseScalar($value));
+
+            return $str !== '' ? $str : null;
         }
 
-        if ($type === 4) { // Multi Select
-            $arr = is_array($value) ? array_values($value) : [self::stringifyBaseScalar($value)];
-            return array_map(fn($v) => ['name' => self::stringifyBaseScalar($v)], $arr);
+        if ($type === 4 || $uiType === 'MultiSelect') {
+            // Lark Bitable Open API v1 requires an array of plain strings for Multi Select
+            $arr = is_array($value) ? array_values($value) : array_map('trim', explode(',', self::stringifyBaseScalar($value)));
+            $clean = array_values(array_filter(array_map(fn ($v) => trim(self::stringifyBaseScalar($v)), $arr), fn ($s) => $s !== ''));
+
+            return ! empty($clean) ? $clean : null;
         }
 
         if ($type === 5) {
@@ -856,7 +1076,10 @@ class LarkBaseService extends LarkService
         }
 
         if ($type === 15 || $uiType === 'Url') {
-            $url = self::stringifyBaseScalar($value);
+            $url = trim(self::stringifyBaseScalar($value));
+            if ($url === '') {
+                return null;
+            }
 
             return [
                 'link' => $url,
@@ -865,7 +1088,7 @@ class LarkBaseService extends LarkService
         }
 
         if ($type === 17 || $uiType === 'Attachment') {
-            return null; // Attachments are handled separately (e.g. UploadMeetingSummaryPdfToLarkBaseJob)
+            return null; // Attachments are handled separately (e.g. SyncMeetingSummaryPdfToLarkBaseJob)
         }
 
         return self::stringifyBaseScalar($value);
@@ -955,16 +1178,29 @@ class LarkBaseService extends LarkService
 
     public static function mapBaseFieldsToLead(array $fields, array $fieldMapping = self::DEFAULT_LEAD_FIELD_MAPPING): array
     {
-        $reverse = array_flip($fieldMapping);
+        // Build safe reverse lookup: larkFieldName -> list of leadsyField keys (avoids array_flip crash on null/empty)
+        $reverse = [];
+        foreach ($fieldMapping as $leadsyField => $larkField) {
+            if (! is_string($larkField) || trim($larkField) === '') {
+                continue;
+            }
+            $reverse[$larkField][] = (string) $leadsyField;
+        }
+
         $attributes = [];
 
         foreach ($fields as $larkField => $value) {
-            $leadsyField = $reverse[$larkField] ?? null;
-            if (! $leadsyField) {
+            $leadsyFields = $reverse[$larkField] ?? [];
+            if (empty($leadsyFields)) {
                 continue;
             }
 
-            $attributes[$leadsyField] = self::normalizeBaseValue($value);
+            $normalized = self::normalizeBaseValue($value);
+            foreach ($leadsyFields as $leadsyField) {
+                if (! array_key_exists($leadsyField, $attributes) || $attributes[$leadsyField] === null || $attributes[$leadsyField] === '') {
+                    $attributes[$leadsyField] = $normalized;
+                }
+            }
         }
 
         return collect($attributes)
@@ -972,6 +1208,7 @@ class LarkBaseService extends LarkService
                 'leadsy_id',
                 'external_id',
                 'company_name',
+                'brand',
                 'website',
                 'email',
                 'phone',
@@ -982,31 +1219,86 @@ class LarkBaseService extends LarkService
                 'external_place_id',
                 'funnel_stage',
                 'owner',
+                'presales_owner',
+                'am_owner',
+                'csm_owner',
                 'contact_name',
                 'contact_phone',
                 'meeting_link',
+                'budget',
+                'authority',
+                'needs',
+                'timeline',
+                'competitor',
             ])
             ->all();
     }
 
     private static function normalizeBaseValue($value)
     {
-        if (is_array($value)) {
-            if (array_key_exists('text', $value)) {
-                return $value['text'];
-            }
-
-            if (isset($value[0]['text'])) {
-                return collect($value)->pluck('text')->implode(', ');
-            }
-
-            if (isset($value[0]['name'])) {
-                return collect($value)->pluck('name')->implode(', ');
-            }
-
-            return json_encode($value);
+        if ($value === null || $value === '' || $value === []) {
+            return null;
         }
 
-        return $value;
+        if (is_array($value)) {
+            // Lark URL object: { "link": "https://...", "text": "..." }
+            if (array_key_exists('link', $value) && is_string($value['link']) && trim($value['link']) !== '') {
+                return trim($value['link']);
+            }
+
+            if (array_key_exists('text', $value)) {
+                return is_scalar($value['text']) ? trim((string) $value['text']) : null;
+            }
+
+            // Lark Person object: { "email": "...", "name": "...", "id": "..." }
+            if (array_key_exists('email', $value) && is_string($value['email']) && trim($value['email']) !== '') {
+                return trim($value['email']);
+            }
+
+            if (array_key_exists('name', $value) && is_string($value['name']) && trim($value['name']) !== '') {
+                return trim($value['name']);
+            }
+
+            // List of rich-text segments (Lark /records/search returns [{"text": "...", "type": "text"}])
+            if (isset($value[0]) && is_array($value[0])) {
+                if (array_key_exists('link', $value[0])) {
+                    $joined = collect($value)->pluck('link')->filter(fn ($v) => is_scalar($v) && trim((string) $v) !== '')->implode(', ');
+
+                    return $joined !== '' ? $joined : null;
+                }
+
+                if (array_key_exists('text', $value[0])) {
+                    $joined = collect($value)->pluck('text')->filter(fn ($v) => is_scalar($v))->implode('');
+
+                    return trim($joined) !== '' ? trim($joined) : null;
+                }
+
+                if (array_key_exists('email', $value[0])) {
+                    $joined = collect($value)->pluck('email')->filter(fn ($v) => is_scalar($v) && trim((string) $v) !== '')->implode(', ');
+
+                    return $joined !== '' ? $joined : null;
+                }
+
+                if (array_key_exists('name', $value[0])) {
+                    $joined = collect($value)->pluck('name')->filter(fn ($v) => is_scalar($v) && trim((string) $v) !== '')->implode(', ');
+
+                    return $joined !== '' ? $joined : null;
+                }
+            }
+
+            // Flat list of scalars (e.g. Multi-Select ["Option A", "Option B"])
+            if (array_is_list($value)) {
+                $scalars = array_values(array_filter(
+                    array_map(fn ($v) => is_scalar($v) ? trim((string) $v) : '', $value),
+                    fn ($s) => $s !== ''
+                ));
+
+                return ! empty($scalars) ? implode(', ', $scalars) : null;
+            }
+
+            return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        }
+
+        return is_string($value) ? (trim($value) !== '' ? trim($value) : null) : $value;
     }
 }

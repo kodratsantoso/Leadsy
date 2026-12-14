@@ -188,25 +188,37 @@ class TriggerLarkAction implements ShouldQueue
             return;
         }
 
-        try {
-            $lead = Lead::with(['industry', 'funnelStage', 'owner'])->findOrFail($this->leadId);
-            $baseService = new LarkBaseService($integration);
+        \App\Support\TenantContext::withTenant((int) $integration->tenant_id, function () use ($integration) {
+            try {
+                $lead = Lead::where('tenant_id', $integration->tenant_id)
+                    ->with(['industry', 'businessCategory', 'funnelStage', 'owner.larkSsoUser', 'presalesOwner.larkSsoUser', 'csmOwner.larkSsoUser', 'amOwner.larkSsoUser'])
+                    ->find($this->leadId);
 
-            LarkBaseTable::where('tenant_id', $integration->tenant_id)
-                ->where('lark_integration_id', $integration->id)
-                ->where('leadsy_entity_type', 'lead')
-                ->where('is_active', true)
-                ->get()
-                ->each(fn (LarkBaseTable $baseTable) => $baseService->upsertLead($lead, $baseTable));
+                if (! $lead) {
+                    return;
+                }
 
-            Log::info('Lark Base sync completed', [
-                'lead_id' => $this->leadId,
-            ]);
-        } catch (Exception $e) {
-            Log::error('Failed to sync lead to Lark Base', [
-                'error' => $e->getMessage(),
-            ]);
-            throw $e;
-        }
+                $baseService = new LarkBaseService($integration);
+
+                LarkBaseTable::where('tenant_id', $integration->tenant_id)
+                    ->where('lark_integration_id', $integration->id)
+                    ->where('leadsy_entity_type', 'lead')
+                    ->where('is_active', true)
+                    ->get()
+                    ->each(fn (LarkBaseTable $baseTable) => $baseService->upsertLead($lead, $baseTable));
+
+                Log::info('Lark Base sync completed', [
+                    'tenant_id' => $integration->tenant_id,
+                    'lead_id' => $this->leadId,
+                ]);
+            } catch (Exception $e) {
+                Log::error('Failed to sync lead to Lark Base', [
+                    'tenant_id' => $integration->tenant_id,
+                    'lead_id' => $this->leadId,
+                    'error' => $e->getMessage(),
+                ]);
+                throw $e;
+            }
+        });
     }
 }

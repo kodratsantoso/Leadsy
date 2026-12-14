@@ -9,6 +9,7 @@ use App\Models\Lead;
 use App\Models\LeadSalesOrder;
 use App\Models\LeadActivity;
 use App\Models\CurrencySetting;
+use App\Models\User;
 use App\Services\AuditService;
 use App\Traits\CalculatesOrderTotals;
 use Illuminate\Http\Request;
@@ -292,26 +293,28 @@ class LeadOrderToCashController extends Controller
  
     protected function authorizeQuotationAccess(LeadQuotation $quotation): void
     {
-        $user = Auth::user();
-        if (! $user || ($user instanceof User && $user->isSuperAdmin())) {
-            return;
+        $user = auth()->user() ?? auth('sanctum')->user();
+        if (! $user instanceof User) {
+            abort(401, 'Unauthenticated.');
         }
 
         $lead = Lead::withoutGlobalScopes()->find($quotation->lead_id);
-        if (! $lead || ($user->tenant_id && $lead->tenant_id !== $user->tenant_id)) {
+        $activeTenantId = (int) (\App\Support\TenantContext::getTenantId() ?? $user->tenant_id ?? -1);
+        if (! $lead || (int) $lead->tenant_id !== $activeTenantId || ! $user->hasRegisteredEmailInTenant((int) $lead->tenant_id)) {
             abort(403, 'Unauthorized access to quotation belonging to another tenant.');
         }
     }
 
     protected function authorizeSalesOrderAccess(LeadSalesOrder $order): void
     {
-        $user = Auth::user();
-        if (! $user || ($user instanceof User && $user->isSuperAdmin())) {
-            return;
+        $user = auth()->user() ?? auth('sanctum')->user();
+        if (! $user instanceof User) {
+            abort(401, 'Unauthenticated.');
         }
 
         $lead = Lead::withoutGlobalScopes()->find($order->lead_id);
-        if (! $lead || ($user->tenant_id && $lead->tenant_id !== $user->tenant_id)) {
+        $activeTenantId = (int) (\App\Support\TenantContext::getTenantId() ?? $user->tenant_id ?? -1);
+        if (! $lead || (int) $lead->tenant_id !== $activeTenantId || ! $user->hasRegisteredEmailInTenant((int) $lead->tenant_id)) {
             abort(403, 'Unauthorized access to sales order belonging to another tenant.');
         }
     }

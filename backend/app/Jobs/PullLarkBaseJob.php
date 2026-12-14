@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\LarkBaseTable;
 use App\Models\LarkIntegration;
 use App\Services\Lark\LarkBaseService;
+use App\Support\TenantContext;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -16,70 +17,119 @@ class PullLarkBaseJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public $timeout = 3600;
-
-    protected $baseTableId;
-    protected $limit;
-
     /**
-     * Create a new job instance.
+     * Stay safely under Horizon supervisor timeout (240s) & Redis retry_after (300s).
+     * Large tables automatically paginate across chained continuation jobs.
      */
-    public function __construct(int $baseTableId, int $limit = 3000)
+    public int $timeout = 220;
+
+    public int $tries = 2;
+
+    protected int $baseTableId;
+
+    protected int $limit;
+
+    protected ?string $startPageToken;
+
+    protected int $processedSoFar;
+
+    public function __construct(int $baseTableId, int $limit = 3000, ?string $startPageToken = null, int $processedSoFar = 0)
     {
         $this->baseTableId = $baseTableId;
         $this->limit = $limit;
+        $this->startPageToken = $startPageToken;
+        $this->processedSoFar = $processedSoFar;
     }
 
-    /**
-     * Execute the job.
-     */
     public function handle(): void
     {
+        $startedAt = microtime(true);
         $baseTable = LarkBaseTable::find($this->baseTableId);
-        if (!$baseTable) return;
+        if (! $baseTable || ! $baseTable->is_active || ! $baseTable->allowsPull()) {
+            return;
+        }
 
         $integration = LarkIntegration::where('tenant_id', $baseTable->tenant_id)
             ->where('is_active', true)
             ->first();
 
-        if (!$integration) return;
-
-        $service = new LarkBaseService($integration);
-        $pageToken = null;
-        $items = [];
-        $limit = $this->limit;
-
-        try {
-            do {
-                $records = $service->searchRecords($baseTable->app_token, $baseTable->table_id, [], [
-                    'page_size' => min(500, $limit - count($items)),
-                    'page_token' => $pageToken,
-                ]);
-
-                $fetchedItems = $records['items'] ?? [];
-                $items = array_merge($items, $fetchedItems);
-                $pageToken = $records['page_token'] ?? null;
-                $hasMore = $records['has_more'] ?? false;
-            } while ($pageToken && $hasMore && count($items) < $limit);
-        } catch (\Throwable $e) {
-            Log::error('PullLarkBaseJob failed to fetch records', ['error' => $e->getMessage(), 'table_id' => $baseTable->id]);
+        if (! $integration) {
             return;
         }
 
-        // Existing mappings logic removed to allow creation of new leads from Lark Base
-        foreach ($items as $record) {
-            $recordId = $record['record_id'] ?? null;
-            if (!$recordId) {
-                continue;
-            }
-            try {
-                $service->syncRecordToLeadWithResult($baseTable, $recordId, $record);
-            } catch (\Exception $exception) {
-                Log::error('PullLarkBaseJob failed to sync record', [
-                    'record_id' => $recordId,
-                    'error' => $exception->getMessage()
-                ]);
-            }
-        }
+        TenantContext::withTenant((int) $baseTable->tenant_id, function () use ($baseTable, $integration, $startedAt) {
+            $service = new LarkBaseService($integration);
+            $pageToken = $this->startPageToken;
+            $processed = $this->processedSoFar;
+            $writebackQueue = [];
+
+            do {
+                $remaining = max(1, $this->limit - $processed);
+                $records = $service->searchRecords(
+                    $baseTable->app_token,
+                    $baseTable->table_id,
+                    [],
+                    [
+                        'page_size' => min(200, $remaining),
+                        'page_token' => $pageToken,
+                    ],
+                    throwOnError: true
+                );
+
+                $fetchedItems = $records['items'] ?? [];
+                $pageToken = $records['page_token'] ?? null;
+                $hasMore = (bool) ($records['has_more'] ?? false);
+
+                foreach ($fetchedItems as $record) {
+                    $recordId = $record['record_id'] ?? null;
+                    if (! $recordId) {
+                        continue;
+                    }
+                    try {
+                        // Defer leadsy_id feedback writes so we can batch-update them instead of N individual PUTs
+                        $res = $service->syncRecordToLeadWithResult($baseTable, $recordId, $record, pushBackLeadsyId: false);
+                        if (! empty($res['needs_leadsy_id_writeback']) && ! empty($res['leadsy_id_field']) && ! empty($res['lead_id'])) {
+                            $writebackQueue[] = [
+                                'record_id' => $recordId,
+                                'fields' => (object) [$res['leadsy_id_field'] => (string) $res['lead_id']],
+                            ];
+                        }
+                    } catch (\Throwable $exception) {
+                        Log::error('PullLarkBaseJob failed to sync record', [
+                            'tenant_id' => $baseTable->tenant_id,
+                            'record_id' => $recordId,
+                            'error' => $exception->getMessage(),
+                        ]);
+                    }
+                    $processed++;
+                    if ($processed >= $this->limit) {
+                        break;
+                    }
+                }
+
+                // Flush batched leadsy_id feedback updates per page (1 API call instead of up to 200)
+                if (! empty($writebackQueue)) {
+                    foreach (array_chunk($writebackQueue, 200) as $wbChunk) {
+                        try {
+                            $service->batchUpdateRecords($baseTable->app_token, $baseTable->table_id, $wbChunk);
+                        } catch (\Throwable $wbErr) {
+                            Log::warning('PullLarkBaseJob batch leadsy_id writeback failed', [
+                                'table_id' => $baseTable->id,
+                                'count' => count($wbChunk),
+                                'error' => $wbErr->getMessage(),
+                            ]);
+                        }
+                    }
+                    $writebackQueue = [];
+                }
+
+                // Time-budget guard: hand off remaining pages to a fresh job before Horizon timeout (240s)
+                if ($pageToken && $hasMore && $processed < $this->limit && (microtime(true) - $startedAt) >= 165.0) {
+                    self::dispatch($baseTable->id, $this->limit, $pageToken, $processed);
+
+                    return;
+                }
+            } while ($pageToken && $hasMore && $processed < $this->limit);
+        });
     }
 }
