@@ -49,6 +49,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  */
 class LarkSync extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     public $timestamps = true;
 
     protected $fillable = [

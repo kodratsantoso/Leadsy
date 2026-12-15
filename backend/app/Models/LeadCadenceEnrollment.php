@@ -9,6 +9,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class LeadCadenceEnrollment extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     use HasFactory;
 
     protected $fillable = [

@@ -61,7 +61,7 @@ jobs:
             sh -c "composer install --ignore-platform-reqs --prefer-dist --no-interaction --no-progress || (sleep 5 && composer install --ignore-platform-reqs --prefer-dist --no-interaction --no-progress)"
           docker run --rm -v "$PWD/backend:/var/www/html" -w /var/www/html \
             -e DB_CONNECTION=sqlite -e DB_DATABASE=:memory: \
-            php:8.2.35-cli sh -c "cp -n .env.example .env && php artisan key:generate && php artisan test --testsuite=Unit && php artisan test --filter ExampleTest"
+            php:8.2.35-cli sh -c "cp -n .env.example .env && php artisan key:generate && php artisan test --testsuite=Unit && php artisan test --filter ExampleTest && php artisan test tests/Feature/MultiTenantZeroTrustAuditTest.php tests/Feature/MultiTenantIsolationTest.php"
 
       - name: Clean Workspace Artifacts
         if: always()

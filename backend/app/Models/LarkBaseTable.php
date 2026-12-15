@@ -46,6 +46,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  */
 class LarkBaseTable extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     protected $fillable = [
         'tenant_id',
         'lark_integration_id',

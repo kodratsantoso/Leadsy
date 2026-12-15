@@ -79,6 +79,8 @@ use Illuminate\Database\Eloquent\Model;
  */
 class RevenueTarget extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     use HasFactory;
 
     protected $fillable = [

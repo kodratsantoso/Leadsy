@@ -4,6 +4,8 @@ namespace App\Services\WhatsApp;
 
 use App\Models\Lead;
 use App\Models\LeadContact;
+use App\Models\Scopes\TenantScope;
+use App\Models\User;
 use App\Models\WhatsappSyncRule;
 
 class WhatsAppSyncEngine
@@ -21,17 +23,29 @@ class WhatsAppSyncEngine
             return null;
         }
 
+        $tenantId = $userId ? User::find($userId)?->tenant_id : null;
+
         $leadQuery = Lead::where('phone', 'like', "%{$cleanPhone}%");
         if ($userId) {
             $leadQuery->where('owner_id', $userId);
+        }
+        if ($tenantId) {
+            $leadQuery->where('tenant_id', $tenantId);
         }
         if ($leadQuery->exists()) {
             return $leadQuery->value('id');
         }
 
         $contactQuery = LeadContact::where('phone', 'like', "%{$cleanPhone}%");
-        if ($userId) {
-            $contactQuery->whereHas('lead', fn ($q) => $q->where('owner_id', $userId));
+        if ($userId || $tenantId) {
+            $contactQuery->whereHas('lead', function ($q) use ($userId, $tenantId) {
+                if ($userId) {
+                    $q->where('owner_id', $userId);
+                }
+                if ($tenantId) {
+                    $q->where('tenant_id', $tenantId);
+                }
+            });
         }
 
         return $contactQuery->value('lead_id');
@@ -57,15 +71,28 @@ class WhatsAppSyncEngine
             return ['allow' => true, 'reason' => 'matched_known_lead', 'lead_id' => $linkedLeadId];
         }
 
-        // Scope rules to the receiving user's tenant so one tenant's keyword rules never
-        // apply to another tenant's messages (2026-09-13 audit — rules previously had no
-        // tenant scoping at all). Falls back to untenanted legacy/global rows.
-        $tenantId = $userId ? \App\Models\User::find($userId)?->tenant_id : null;
-        $rulesQuery = WhatsappSyncRule::where('enabled', true);
-        $rulesQuery = $tenantId
-            ? $rulesQuery->where(fn ($q) => $q->where('tenant_id', $tenantId)->orWhereNull('tenant_id'))
-            : $rulesQuery->whereNull('tenant_id');
-        $rules = $rulesQuery->get();
+        // Scope rules strictly to the receiving user's tenant first so one tenant's
+        // keyword rules never apply to another tenant's messages. Only falls back to
+        // untenanted global defaults if the tenant has not defined its own rules.
+        $tenantId = $userId ? User::find($userId)?->tenant_id : null;
+        if ($tenantId) {
+            $rules = WhatsappSyncRule::withoutGlobalScope(TenantScope::class)
+                ->where('enabled', true)
+                ->where('tenant_id', $tenantId)
+                ->get();
+
+            if ($rules->isEmpty()) {
+                $rules = WhatsappSyncRule::withoutGlobalScope(TenantScope::class)
+                    ->where('enabled', true)
+                    ->whereNull('tenant_id')
+                    ->get();
+            }
+        } else {
+            $rules = WhatsappSyncRule::withoutGlobalScope(TenantScope::class)
+                ->where('enabled', true)
+                ->whereNull('tenant_id')
+                ->get();
+        }
 
         // Separate rules by type
         $excludeKeywords = $rules->where('rule_type', 'exclude_keyword')->pluck('rule_value');

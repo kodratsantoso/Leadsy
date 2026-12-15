@@ -9,6 +9,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class LeadCompanyNews extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     use HasFactory;
 
     protected $table = 'lead_company_news';

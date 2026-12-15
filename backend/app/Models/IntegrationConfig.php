@@ -37,6 +37,8 @@ use Illuminate\Support\Facades\Crypt;
  */
 class IntegrationConfig extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     protected $fillable = [
         'tenant_id',
         'category',

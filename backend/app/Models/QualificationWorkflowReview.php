@@ -65,6 +65,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  */
 class QualificationWorkflowReview extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     protected $fillable = [
         'tenant_id', 'workflow_id', 'lead_id', 'lead_qualification_id', 'status',
         'decision', 'current_stage_code', 'recommended_status', 'final_status',

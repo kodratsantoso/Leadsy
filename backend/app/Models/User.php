@@ -128,10 +128,17 @@ class User extends Authenticatable
         return $this->hasOne(LarkSsoUser::class);
     }
 
+    public function tenantMemberships(): HasMany
+    {
+        return $this->hasMany(TenantMembership::class);
+    }
+
     /**
      * Zero-trust multi-tenant membership check:
      * Even a SaaS Platform Superadmin may ONLY inspect or act upon a tenant's
-     * operational data if their login email is actively registered on that tenant.
+     * operational data if their login email is actively registered on that tenant
+     * (either as primary tenant, via an active TenantMembership, or via an active
+     * matching email account on that tenant).
      */
     public function hasRegisteredEmailInTenant(int $tenantId): bool
     {
@@ -141,6 +148,18 @@ class User extends Authenticatable
 
         if ($this->tenant_id !== null && (int) $this->tenant_id === $tenantId) {
             return true;
+        }
+
+        if ($this->id) {
+            $hasActiveMembership = TenantMembership::query()
+                ->where('user_id', $this->id)
+                ->where('tenant_id', $tenantId)
+                ->where('status', TenantMembership::STATUS_ACTIVE)
+                ->exists();
+
+            if ($hasActiveMembership) {
+                return true;
+            }
         }
 
         $email = mb_strtolower(trim((string) $this->email));
@@ -169,6 +188,18 @@ class User extends Authenticatable
         $ids = [];
         if ($this->tenant_id !== null && (int) $this->tenant_id > 0) {
             $ids[] = (int) $this->tenant_id;
+        }
+
+        if ($this->id) {
+            $membershipTenantIds = TenantMembership::query()
+                ->where('user_id', $this->id)
+                ->where('status', TenantMembership::STATUS_ACTIVE)
+                ->pluck('tenant_id')
+                ->map(fn ($id) => (int) $id)
+                ->filter(fn ($id) => $id > 0)
+                ->all();
+
+            $ids = array_merge($ids, $membershipTenantIds);
         }
 
         $email = mb_strtolower(trim((string) $this->email));

@@ -236,15 +236,19 @@ class LeadScoringService
      */
     private function getScopedIcpConfig(Lead $lead)
     {
+        if ($lead->tenant_id) {
+            $tenantConfigs = LeadIcpConfig::query()
+                ->where('tenant_id', $lead->tenant_id)
+                ->orderByDesc('priority_weight')
+                ->get();
+
+            if ($tenantConfigs->isNotEmpty()) {
+                return $tenantConfigs;
+            }
+        }
+
         return LeadIcpConfig::query()
-            ->when(
-                $lead->tenant_id,
-                fn ($query) => $query->where(function ($inner) use ($lead) {
-                    $inner->where('tenant_id', $lead->tenant_id)
-                        ->orWhereNull('tenant_id');
-                }),
-                fn ($query) => $query->whereNull('tenant_id')
-            )
+            ->whereNull('tenant_id')
             ->orderByDesc('priority_weight')
             ->get();
     }

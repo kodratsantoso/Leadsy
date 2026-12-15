@@ -35,6 +35,8 @@ use Illuminate\Database\Eloquent\Model;
  */
 class TargetAchievementSnapshot extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     use HasFactory;
 
     public $timestamps = false;

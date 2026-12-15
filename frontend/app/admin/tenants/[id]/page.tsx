@@ -69,6 +69,8 @@ interface TenantDeepData {
     is_active: boolean;
     created_at: string;
   }>;
+  has_tenant_access?: boolean;
+  data_access_restricted?: boolean;
   modules: Record<string, boolean>;
   integrations: {
     lark: {
@@ -284,6 +286,10 @@ export default function TenantDeepConsolePage() {
   };
 
   const handleExportData = async () => {
+    if (data?.data_access_restricted) {
+      showToast("Akses export ditolak: email login Anda tidak terdaftar pada tenant ini.", "error");
+      return;
+    }
     try {
       const res = await apiFetch(`/api/platform/tenants/${tenantId}/export`);
       if (res.ok) {
@@ -298,6 +304,9 @@ export default function TenantDeepConsolePage() {
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
         showToast("Tenant export downloaded successfully");
+      } else {
+        const err = await res.json().catch(() => null);
+        showToast(err?.message || "Akses export data tenant ditolak.", "error");
       }
     } catch (e) {
       showToast("Failed to export tenant data", "error");
@@ -306,6 +315,10 @@ export default function TenantDeepConsolePage() {
 
   const handleImpersonate = async () => {
     if (!data?.tenant) return;
+    if (data.data_access_restricted) {
+      showToast("Akses Assist/Impersonate ditolak: email login Anda tidak terdaftar pada tenant ini.", "error");
+      return;
+    }
     try {
       const res = await apiFetch(`/api/platform/tenants/${tenantId}/impersonate`, {
         method: "POST",
@@ -330,6 +343,8 @@ export default function TenantDeepConsolePage() {
           useAuthStore.getState().setAuth(json.data.token, json.data.user);
         }
         window.location.href = "/dashboard";
+      } else {
+        showToast(json?.message || "Akses Assist/Impersonate ditolak oleh kebijakan Zero-Trust.", "error");
       }
     } catch (e) {
       showToast("Failed to impersonate tenant admin", "error");
@@ -361,6 +376,7 @@ export default function TenantDeepConsolePage() {
   }
 
   const { tenant, plan, quotas, users, modules, integrations, recent_logs } = data;
+  const isDataRestricted = Boolean(data.data_access_restricted);
 
   const featureCatalog = [
     { key: "ai_profiling", label: "AI Screening & Smart Profiling", desc: "Automated B2B lead enrichment & AI scoring models" },
@@ -441,7 +457,13 @@ export default function TenantDeepConsolePage() {
             variant="outline"
             size="sm"
             onClick={handleExportData}
-            className="rounded-xl border-border hover:bg-muted text-xs gap-1.5"
+            disabled={isDataRestricted}
+            title={
+              isDataRestricted
+                ? "Dibatasi Zero-Trust: email login Anda tidak terdaftar pada tenant ini"
+                : "Download tenant export JSON"
+            }
+            className="rounded-xl border-border hover:bg-muted text-xs gap-1.5 disabled:opacity-50"
           >
             <Download className="h-3.5 w-3.5" />
             Export JSON
@@ -450,7 +472,7 @@ export default function TenantDeepConsolePage() {
             variant="outline"
             size="sm"
             onClick={handleFlushCache}
-            className="rounded-xl border-border hover:bg-muted text-xs gap-1.5 text-cyan-400 hover:text-cyan-300"
+            className="rounded-xl border-border hover:bg-muted text-xs gap-1.5 text-cyan-600 dark:text-cyan-400 hover:text-cyan-700 dark:hover:text-cyan-300"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Flush Cache
@@ -458,13 +480,39 @@ export default function TenantDeepConsolePage() {
           <Button
             size="sm"
             onClick={handleImpersonate}
-            className="rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs gap-1.5 shadow-md shadow-primary/20"
+            disabled={isDataRestricted}
+            title={
+              isDataRestricted
+                ? "Dibatasi Zero-Trust: email login Anda tidak terdaftar pada tenant ini"
+                : "Masuk ke workspace tenant"
+            }
+            className="rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs gap-1.5 shadow-md shadow-primary/20 disabled:opacity-50"
           >
             <UserCheck className="h-3.5 w-3.5" />
-            Assist / Impersonate
+            {isDataRestricted ? "Assist Restricted" : "Assist / Impersonate"}
           </Button>
         </div>
       </div>
+
+      {/* Zero-Trust Data Isolation Notice Banner */}
+      {isDataRestricted && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 text-amber-900 dark:text-amber-200"
+        >
+          <Lock className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="space-y-1 text-xs leading-relaxed">
+            <p className="font-semibold text-amber-950 dark:text-amber-100">
+              Mode Isolasi Zero-Trust Aktif — Akses Data Operasional Tenant Dibatasi
+            </p>
+            <p>
+              Email login Anda tidak terdaftar pada workspace <span className="font-semibold">{tenant.name}</span>.
+              Daftar pengguna (PII), log audit tenant, export data, reset password, dan impersonate dinonaktifkan
+              secara otomatis. Anda tetap dapat mengelola metrik kuota, paket langganan, dan status layanan tenant.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Tabs Navigation */}
       <div className="flex overflow-x-auto border-b border-border/60 scrollbar-none gap-2 pb-1">
@@ -1204,7 +1252,13 @@ export default function TenantDeepConsolePage() {
                   variant="outline"
                   size="sm"
                   onClick={handleExportData}
-                  className="rounded-xl border-border hover:bg-muted text-xs shrink-0 gap-1.5"
+                  disabled={isDataRestricted}
+                  title={
+                    isDataRestricted
+                      ? "Dibatasi Zero-Trust: email login Anda tidak terdaftar pada tenant ini"
+                      : "Download tenant JSON dump"
+                  }
+                  className="rounded-xl border-border hover:bg-muted text-xs shrink-0 gap-1.5 disabled:opacity-50"
                 >
                   <Download className="h-4 w-4" /> Download JSON Dump
                 </Button>

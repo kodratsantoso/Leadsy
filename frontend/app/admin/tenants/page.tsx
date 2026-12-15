@@ -33,6 +33,8 @@ interface TenantItem {
   features: Record<string, boolean>;
   users_count: number;
   leads_count: number;
+  has_tenant_access?: boolean;
+  data_access_restricted?: boolean;
   admin: {
     id: number;
     name: string;
@@ -95,6 +97,11 @@ export default function PlatformAdminTenantsPage() {
   };
 
   const handleImpersonate = async (tenant: TenantItem) => {
+    if (tenant.data_access_restricted) {
+      setNotice("Akses ditolak (Zero-Trust): email login Anda tidak terdaftar pada tenant ini.");
+      setTimeout(() => setNotice(null), 5000);
+      return;
+    }
     try {
       const res = await apiFetch(`/api/platform/tenants/${tenant.id}/impersonate`, {
         method: "POST",
@@ -124,6 +131,9 @@ export default function PlatformAdminTenantsPage() {
           useAuthStore.getState().setUser(json.data.user);
         }
         window.location.href = "/dashboard";
+      } else {
+        setNotice(json?.message || "Akses ditolak: email login Anda tidak terdaftar pada tenant ini.");
+        setTimeout(() => setNotice(null), 5000);
       }
     } catch (e) {
       console.error("Failed to impersonate tenant:", e);
@@ -445,7 +455,16 @@ export default function PlatformAdminTenantsPage() {
 
                       {/* Primary Admin */}
                       <td className="px-6 py-4">
-                        {tenant.admin ? (
+                        {tenant.data_access_restricted ? (
+                          <Badge
+                            variant="outline"
+                            className="border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[10px] font-medium gap-1"
+                            title="Email login Anda tidak terdaftar pada tenant ini (Zero-Trust)"
+                          >
+                            <Lock className="h-3 w-3" />
+                            Zero-Trust Protected
+                          </Badge>
+                        ) : tenant.admin ? (
                           <div className="text-xs">
                             <p className="font-medium text-foreground">{tenant.admin.name}</p>
                             <p className="text-muted-foreground font-mono text-[11px]">{tenant.admin.email}</p>
@@ -512,8 +531,13 @@ export default function PlatformAdminTenantsPage() {
                             variant="outline"
                             size="sm"
                             onClick={() => handleImpersonate(tenant)}
-                            className="h-8 rounded-lg px-2.5 text-xs border-border hover:bg-accent text-primary flex items-center gap-1"
-                            title="Impersonate / Assist Workspace as Tenant Admin"
+                            disabled={Boolean(tenant.data_access_restricted)}
+                            className="h-8 rounded-lg px-2.5 text-xs border-border hover:bg-accent text-primary flex items-center gap-1 disabled:opacity-45"
+                            title={
+                              tenant.data_access_restricted
+                                ? "Dibatasi Zero-Trust: email login Anda tidak terdaftar pada tenant ini"
+                                : "Impersonate / Assist Workspace as Tenant Admin"
+                            }
                           >
                             <UserCheck className="h-3.5 w-3.5" />
                             <span className="hidden sm:inline">Assist</span>

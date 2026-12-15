@@ -72,6 +72,8 @@ use Illuminate\Database\Eloquent\SoftDeletes;
  */
 class IntegrationConnection extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     use SoftDeletes;
 
     protected $fillable = [

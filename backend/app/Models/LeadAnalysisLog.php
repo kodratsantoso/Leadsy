@@ -27,6 +27,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  */
 class LeadAnalysisLog extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     public const UPDATED_AT = null;
 
     protected $fillable = [

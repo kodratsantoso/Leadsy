@@ -41,6 +41,8 @@ use Illuminate\Database\Eloquent\Model;
  */
 class AiUsageLog extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     protected $fillable = [
         'tenant_id',
         'user_id',

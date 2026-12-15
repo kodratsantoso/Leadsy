@@ -183,15 +183,21 @@ class HumanVerificationWorkflowService
     {
         $tenantId = $lead->tenant_id ?? ($user?->tenant_id ?? (request()->user()?->tenant_id ?? null));
 
-        return QualificationWorkflow::query()
-            ->when(
-                $tenantId,
-                fn ($query) => $query->where(function ($inner) use ($tenantId) {
-                    $inner->where('tenant_id', $tenantId)
-                        ->orWhereNull('tenant_id');
-                }),
-                fn ($query) => $query->whereNull('tenant_id')
-            )
+        if ($tenantId) {
+            $tenantWorkflow = QualificationWorkflow::withoutGlobalScope(\App\Models\Scopes\TenantScope::class)
+                ->where('tenant_id', $tenantId)
+                ->where('is_active', true)
+                ->where('requires_approval', true)
+                ->orderByDesc('id')
+                ->first();
+
+            if ($tenantWorkflow) {
+                return $tenantWorkflow;
+            }
+        }
+
+        return QualificationWorkflow::withoutGlobalScope(\App\Models\Scopes\TenantScope::class)
+            ->whereNull('tenant_id')
             ->where('is_active', true)
             ->where('requires_approval', true)
             ->orderByDesc('id')

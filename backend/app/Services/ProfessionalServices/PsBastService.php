@@ -41,7 +41,7 @@ class PsBastService
             $estimation = $plan->estimations()->first();
             $leadId = $estimation ? $estimation->lead_id : null;
             
-            $tenantId = $plan->tenant_id ?? auth()->user()?->tenant_id ?? 1;
+            $tenantId = (int) ($plan->tenant_id ?? \App\Support\TenantContext::requireTenantId(auth()->user() ?? auth('sanctum')->user()));
             try {
                 $bastNumber = app(\App\Services\Setting\DocumentNumberingService::class)->getNextNumber('bast', $tenantId);
             } catch (\Throwable $e) {

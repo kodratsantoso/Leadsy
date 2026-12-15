@@ -78,11 +78,37 @@ class TenantContext
 
         try {
             static::setTenantId($tenantId);
+            \App\Services\Security\TenantDatabaseContextService::apply($tenantId);
             return $callback();
         } finally {
             static::setTenantId($previousTenantId);
             static::setBypass($previousBypass);
+            \App\Services\Security\TenantDatabaseContextService::apply($previousTenantId);
         }
+    }
+
+    /**
+     * Resolve and require a valid active tenant ID for the current request/user.
+     * Fails closed with HTTP 403 if no tenant is bound or if the user's login email
+     * is not registered on the resolved tenant (zero-trust isolation).
+     */
+    public static function requireTenantId(?\App\Models\User $user = null): int
+    {
+        $tenantId = static::$tenantId;
+
+        if (($tenantId === null || $tenantId <= 0) && $user?->tenant_id) {
+            $tenantId = (int) $user->tenant_id;
+        }
+
+        if ($tenantId === null || $tenantId <= 0) {
+            abort(403, 'Akses ditolak: konteks tenant aktif tidak ditemukan.');
+        }
+
+        if ($user && ! $user->hasRegisteredEmailInTenant($tenantId)) {
+            abort(403, 'Akses ditolak: email login Anda tidak terdaftar pada tenant aktif.');
+        }
+
+        return $tenantId;
     }
 
     /**

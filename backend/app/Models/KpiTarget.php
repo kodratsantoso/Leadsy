@@ -70,6 +70,8 @@ use Illuminate\Database\Eloquent\Model;
  */
 class KpiTarget extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     use HasFactory;
 
     protected $fillable = [

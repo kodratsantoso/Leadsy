@@ -109,12 +109,17 @@ class PlatformAdminController extends Controller
             $perPage = min((int) $request->input('per_page', 15), 100);
             $paginator = $query->orderBy('id', 'asc')->paginate($perPage);
 
-            // Enrich with plan metadata and primary admin
-            $enriched = $paginator->getCollection()->map(function (Tenant $tenant) {
-                $primaryAdmin = User::withoutGlobalScopes()
-                    ->where('tenant_id', $tenant->id)
-                    ->orderBy('id', 'asc')
-                    ->first(['id', 'name', 'email']);
+            // Enrich with plan metadata and primary admin (zero-trust: redact admin PII if actor is not registered on tenant)
+            $currentUser = $request->user();
+            $enriched = $paginator->getCollection()->map(function (Tenant $tenant) use ($currentUser) {
+                $hasMembership = $currentUser ? $currentUser->hasRegisteredEmailInTenant($tenant->id) : false;
+
+                $primaryAdmin = $hasMembership
+                    ? User::withoutGlobalScopes()
+                        ->where('tenant_id', $tenant->id)
+                        ->orderBy('id', 'asc')
+                        ->first(['id', 'name', 'email'])
+                    : null;
 
                 $meta = $tenant->metadata ?? [];
 
@@ -133,6 +138,8 @@ class PlatformAdminController extends Controller
                     'features' => $meta['features'] ?? ['ai_profiling' => true, 'whatsapp_crm' => true, 'map_territory' => true],
                     'users_count' => $tenant->users_count,
                     'leads_count' => $tenant->leads_count,
+                    'has_tenant_access' => $hasMembership,
+                    'data_access_restricted' => ! $hasMembership,
                     'admin' => $primaryAdmin ? [
                         'id' => $primaryAdmin->id,
                         'name' => $primaryAdmin->name,
@@ -444,7 +451,8 @@ class PlatformAdminController extends Controller
                 ], 403);
             }
 
-            // Only issue token for the matching registered email user on that tenant
+            // Prefer the matching registered email user on that tenant; otherwise use
+            // the authenticated user backed by an active TenantMembership row.
             $targetUser = User::withoutGlobalScopes()
                 ->where('tenant_id', $tenant->id)
                 ->where('is_active', true)
@@ -452,10 +460,7 @@ class PlatformAdminController extends Controller
                 ->first();
 
             if (! $targetUser) {
-                return response()->json([
-                    'error' => 'not_found',
-                    'message' => 'No active account matching your login email was found in this tenant.',
-                ], 404);
+                $targetUser = $currentUser;
             }
 
             $token = $targetUser->createToken('superadmin-impersonation', ['*'])->plainTextToken;
@@ -1363,6 +1368,8 @@ class PlatformAdminController extends Controller
                         ],
                     ],
                     'users' => $users,
+                    'has_tenant_access' => $hasMembership,
+                    'data_access_restricted' => ! $hasMembership,
                     'modules' => $resolvedModules,
                     'integrations' => [
                         'lark' => [
@@ -1379,10 +1386,35 @@ class PlatformAdminController extends Controller
 
     /**
      * Reset a tenant user's password from admin support console.
+     * Zero-trust rule: only allowed if the SaaS admin's email is actively
+     * registered on this tenant (prevents account takeover of tenant data).
      */
     public function resetTenantUserPassword(Request $request, int $tenantId, int $userId): JsonResponse
     {
         return TenantContext::withoutTenantScope(function () use ($request, $tenantId, $userId) {
+            $currentUser = $request->user();
+            if (! $currentUser || ! $currentUser->hasRegisteredEmailInTenant($tenantId)) {
+                AuditLog::create([
+                    'tenant_id' => $tenantId,
+                    'user_id' => $currentUser?->id,
+                    'action' => 'tenant.user_password_reset_denied',
+                    'module' => 'platform',
+                    'record_type' => User::class,
+                    'record_id' => $userId,
+                    'status' => 'denied',
+                    'risk_level' => 'high',
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                    'after_value' => ['reason' => 'Login email not registered on target tenant'],
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'error' => 'tenant_access_denied',
+                    'message' => 'Akses ditolak: email login Anda tidak terdaftar pada tenant ini untuk mereset password pengguna.',
+                ], 403);
+            }
+
             $user = User::where('tenant_id', $tenantId)->findOrFail($userId);
 
             $tempPassword = 'Ldsy!' . Str::random(10) . '#26';
@@ -1416,10 +1448,35 @@ class PlatformAdminController extends Controller
 
     /**
      * Toggle active state of a user within a tenant.
+     * Zero-trust rule: only allowed if the SaaS admin's email is actively
+     * registered on this tenant.
      */
     public function toggleTenantUserActive(Request $request, int $tenantId, int $userId): JsonResponse
     {
         return TenantContext::withoutTenantScope(function () use ($request, $tenantId, $userId) {
+            $currentUser = $request->user();
+            if (! $currentUser || ! $currentUser->hasRegisteredEmailInTenant($tenantId)) {
+                AuditLog::create([
+                    'tenant_id' => $tenantId,
+                    'user_id' => $currentUser?->id,
+                    'action' => 'tenant.user_status_toggle_denied',
+                    'module' => 'platform',
+                    'record_type' => User::class,
+                    'record_id' => $userId,
+                    'status' => 'denied',
+                    'risk_level' => 'high',
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                    'after_value' => ['reason' => 'Login email not registered on target tenant'],
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'error' => 'tenant_access_denied',
+                    'message' => 'Akses ditolak: email login Anda tidak terdaftar pada tenant ini untuk mengubah status pengguna.',
+                ], 403);
+            }
+
             $user = User::where('tenant_id', $tenantId)->findOrFail($userId);
             $newState = !$user->is_active;
             $user->is_active = $newState;

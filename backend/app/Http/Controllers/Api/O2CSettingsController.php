@@ -15,9 +15,9 @@ use Illuminate\Validation\Rule;
  
 class O2CSettingsController extends Controller
 {
-    private function resolveTenantId(Request $request): ?int
+    private function resolveTenantId(Request $request): int
     {
-        return $request->user()?->tenant_id;
+        return \App\Support\TenantContext::requireTenantId($request->user());
     }
 
     // === TAX CODES CRUD ===
@@ -89,7 +89,7 @@ class O2CSettingsController extends Controller
     {
         $tenantId = $this->resolveTenantId($request);
         $taxCode = TaxCode::findOrFail($id);
-        if ($taxCode->tenant_id !== null && $taxCode->tenant_id !== $tenantId) {
+        if ($taxCode->tenant_id === null || (int) $taxCode->tenant_id !== $tenantId) {
             return response()->json(['message' => 'Unauthorized access to tax code.'], 403);
         }
  
@@ -144,7 +144,7 @@ class O2CSettingsController extends Controller
     {
         $tenantId = $this->resolveTenantId($request);
         $taxCode = TaxCode::findOrFail($id);
-        if ($taxCode->tenant_id !== null && $taxCode->tenant_id !== $tenantId) {
+        if ($taxCode->tenant_id === null || (int) $taxCode->tenant_id !== $tenantId) {
             return response()->json(['message' => 'Unauthorized access to tax code.'], 403);
         }
 
@@ -227,7 +227,7 @@ class O2CSettingsController extends Controller
     {
         $tenantId = $this->resolveTenantId($request);
         $whtCode = WithholdingTaxCode::findOrFail($id);
-        if ($whtCode->tenant_id !== null && $whtCode->tenant_id !== $tenantId) {
+        if ($whtCode->tenant_id === null || (int) $whtCode->tenant_id !== $tenantId) {
             return response()->json(['message' => 'Unauthorized access to withholding tax code.'], 403);
         }
  
@@ -282,7 +282,7 @@ class O2CSettingsController extends Controller
     {
         $tenantId = $this->resolveTenantId($request);
         $whtCode = WithholdingTaxCode::findOrFail($id);
-        if ($whtCode->tenant_id !== null && $whtCode->tenant_id !== $tenantId) {
+        if ($whtCode->tenant_id === null || (int) $whtCode->tenant_id !== $tenantId) {
             return response()->json(['message' => 'Unauthorized access to withholding tax code.'], 403);
         }
 

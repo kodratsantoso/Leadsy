@@ -29,7 +29,7 @@ class LeadGeneratorNewsletterController extends Controller
      */
     public function industries(Request $request): JsonResponse
     {
-        $tenantId = (int) ($request->user()?->tenant_id ?? 1);
+        $tenantId = \App\Support\TenantContext::requireTenantId($request->user());
 
         $industries = Industry::forTenantOrDefault($tenantId)
             ->where('is_active', true)
@@ -93,7 +93,7 @@ class LeadGeneratorNewsletterController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $tenantId = (int) ($request->user()?->tenant_id ?? 1);
+        $tenantId = \App\Support\TenantContext::requireTenantId($request->user());
         $requestedIndustryId = $request->integer('industry_id');
 
         $tenantIndustryIds = Industry::forTenantOrDefault($tenantId)
@@ -267,7 +267,7 @@ class LeadGeneratorNewsletterController extends Controller
             'force' => 'nullable|boolean',
         ]);
 
-        $tenantId = (int) ($request->user()?->tenant_id ?? 1);
+        $tenantId = \App\Support\TenantContext::requireTenantId($request->user());
         $userId = $request->user()?->id;
         $industryId = (int) $validated['industry_id'];
         $subIndustryId = ! empty($validated['sub_industry_id']) ? (int) $validated['sub_industry_id'] : null;
@@ -346,7 +346,7 @@ class LeadGeneratorNewsletterController extends Controller
      */
     public function syncStatus(Request $request, int $id): JsonResponse
     {
-        $tenantId = (int) ($request->user()?->tenant_id ?? 1);
+        $tenantId = \App\Support\TenantContext::requireTenantId($request->user());
 
         $log = IndustryNewsSyncLog::withoutGlobalScopes()
             ->where('tenant_id', $tenantId)
@@ -374,7 +374,7 @@ class LeadGeneratorNewsletterController extends Controller
             'trigger_ai_enrichment' => 'nullable|boolean',
         ]);
 
-        $tenantId = (int) ($request->user()?->tenant_id ?? 1);
+        $tenantId = \App\Support\TenantContext::requireTenantId($request->user());
         $userId = (int) $request->user()->id;
         $triggerAi = $validated['trigger_ai_enrichment'] ?? true;
 

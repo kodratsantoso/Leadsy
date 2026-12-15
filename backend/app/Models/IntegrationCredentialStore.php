@@ -52,6 +52,8 @@ use Illuminate\Database\Eloquent\SoftDeletes;
  */
 class IntegrationCredentialStore extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     use SoftDeletes;
 
     protected $fillable = [

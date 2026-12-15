@@ -21,7 +21,7 @@ class DocumentNumberingController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $tenantId = $request->user()?->tenant_id ?? 1;
+        $tenantId = \App\Support\TenantContext::requireTenantId($request->user());
         $sequences = $this->numberingService->getSequencesForTenant($tenantId);
 
         return response()->json([
@@ -48,7 +48,7 @@ class DocumentNumberingController extends Controller
      */
     public function update(Request $request, string $documentType): JsonResponse
     {
-        $tenantId = $request->user()?->tenant_id ?? 1;
+        $tenantId = \App\Support\TenantContext::requireTenantId($request->user());
 
         $validated = $request->validate([
             'prefix' => 'required|string|max:30',

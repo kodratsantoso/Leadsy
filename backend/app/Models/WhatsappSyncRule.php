@@ -26,6 +26,8 @@ use Illuminate\Database\Eloquent\Model;
  */
 class WhatsappSyncRule extends Model
 {
+    use \App\Models\Traits\BelongsToTenant;
+
     protected $fillable = [
         'tenant_id',
         'rule_type',

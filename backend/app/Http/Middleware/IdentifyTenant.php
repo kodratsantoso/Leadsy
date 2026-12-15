@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\Security\TenantDatabaseContextService;
 use App\Support\TenantContext;
 use Closure;
 use Illuminate\Http\Request;
@@ -20,6 +21,7 @@ class IdentifyTenant
      */
     public function handle(Request $request, Closure $next): Response
     {
+        $previousTenantId = TenantContext::getTenantId();
         $user = $request->user() ?? auth('sanctum')->user();
 
         if ($user) {
@@ -44,8 +46,15 @@ class IdentifyTenant
                 // Fail-closed sentinel so TenantScope never leaks cross-tenant records
                 TenantContext::setTenantId(-1);
             }
+
+            TenantDatabaseContextService::apply(TenantContext::getTenantId());
         }
 
-        return $next($request);
+        try {
+            return $next($request);
+        } finally {
+            TenantContext::setTenantId($previousTenantId);
+            TenantDatabaseContextService::apply($previousTenantId);
+        }
     }
 }

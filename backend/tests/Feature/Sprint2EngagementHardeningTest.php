@@ -10,6 +10,7 @@ use App\Models\LeadBattleCard;
 use App\Models\LeadFunnelHistory;
 use App\Models\Permission;
 use App\Models\Role;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Services\Sales\CompetitiveBattleCardService;
 use App\Services\Sales\FunnelStageRecommendationService;
@@ -24,9 +25,17 @@ class Sprint2EngagementHardeningTest extends TestCase
 
     private User $user;
 
+    private Tenant $tenant;
+
     protected function setUp(): void
     {
         parent::setUp();
+
+        $this->tenant = Tenant::create([
+            'name' => 'Sprint2 Test Tenant',
+            'slug' => 'sprint2-test-tenant',
+            'status' => 'active',
+        ]);
 
         $role = Role::firstOrCreate(['name' => 'superadmin'], ['display_name' => 'Superadmin', 'is_active' => true]);
         $p1 = Permission::firstOrCreate(['name' => 'leads.view'], ['module' => 'leads', 'display_name' => 'View Leads']);
@@ -35,6 +44,7 @@ class Sprint2EngagementHardeningTest extends TestCase
 
         $this->user = User::factory()->create([
             'role_id' => $role->id,
+            'tenant_id' => $this->tenant->id,
         ]);
     }
 
@@ -54,6 +64,7 @@ class Sprint2EngagementHardeningTest extends TestCase
 
         // Lead with an activity logged 20 days ago (threshold for proposal is 7 days)
         $stalledLead = Lead::create([
+            'tenant_id' => $this->tenant->id,
             'company_name' => 'PT Mandek Jaya',
             'funnel_stage_id' => $stage->id,
             'qualification_status' => 'qualified',
@@ -71,6 +82,7 @@ class Sprint2EngagementHardeningTest extends TestCase
 
         // Active lead with activity yesterday
         $activeLead = Lead::create([
+            'tenant_id' => $this->tenant->id,
             'company_name' => 'PT Lancar Makmur',
             'funnel_stage_id' => $stage->id,
             'qualification_status' => 'qualified',

@@ -6,6 +6,7 @@ use App\Models\IcpProfile;
 use App\Models\Lead;
 use App\Models\LeadIcpConfig;
 use App\Models\LeadIcpMatch;
+use App\Models\Scopes\TenantScope;
 use Illuminate\Support\Str;
 
 class ICPMatchingService
@@ -14,30 +15,33 @@ class ICPMatchingService
     {
         $lead->loadMissing('contacts', 'industry', 'territory');
 
-        $profile ??= IcpProfile::query()
-            ->when(
-                $lead->tenant_id,
-                fn ($query) => $query->where(function ($inner) use ($lead) {
-                    $inner->where('tenant_id', $lead->tenant_id)
-                        ->orWhereNull('tenant_id');
-                }),
-                fn ($query) => $query->whereNull('tenant_id')
-            )
+        if (! $profile && $lead->tenant_id) {
+            $profile = IcpProfile::withoutGlobalScope(TenantScope::class)
+                ->where('tenant_id', $lead->tenant_id)
+                ->where('is_active', true)
+                ->orderByDesc('id')
+                ->first();
+        }
+
+        $profile ??= IcpProfile::withoutGlobalScope(TenantScope::class)
+            ->whereNull('tenant_id')
             ->where('is_active', true)
             ->orderByDesc('id')
             ->first();
 
-        $configRows = LeadIcpConfig::query()
-            ->when(
-                $lead->tenant_id,
-                fn ($query) => $query->where(function ($inner) use ($lead) {
-                    $inner->where('tenant_id', $lead->tenant_id)
-                        ->orWhereNull('tenant_id');
-                }),
-                fn ($query) => $query->whereNull('tenant_id')
-            )
-            ->orderByDesc('priority_weight')
-            ->get();
+        $configRows = $lead->tenant_id
+            ? LeadIcpConfig::query()
+                ->where('tenant_id', $lead->tenant_id)
+                ->orderByDesc('priority_weight')
+                ->get()
+            : collect();
+
+        if ($configRows->isEmpty()) {
+            $configRows = LeadIcpConfig::query()
+                ->whereNull('tenant_id')
+                ->orderByDesc('priority_weight')
+                ->get();
+        }
 
         if ($configRows->isNotEmpty()) {
             $result = $this->matchAgainstConfigRows($lead, $configRows, $profile);

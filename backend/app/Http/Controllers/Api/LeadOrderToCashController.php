@@ -611,7 +611,7 @@ class LeadOrderToCashController extends Controller
         }
  
         return DB::transaction(function () use ($quotation) {
-            $tenantId = Auth::user()->tenant_id ?? $quotation->lead?->tenant_id ?? 1;
+            $tenantId = \App\Support\TenantContext::requireTenantId(auth()->user() ?? auth('sanctum')->user());
             $soNumber = app(\App\Services\Setting\DocumentNumberingService::class)->getNextNumber('sales_order', $tenantId);
 
             $order = LeadSalesOrder::create([
@@ -842,7 +842,7 @@ class LeadOrderToCashController extends Controller
         }
 
         return DB::transaction(function () use ($lead, $validated, $totals, $currency) {
-            $tenantId = Auth::user()->tenant_id ?? $lead->tenant_id ?? 1;
+            $tenantId = \App\Support\TenantContext::requireTenantId(auth()->user() ?? auth('sanctum')->user());
             $soNumber = app(\App\Services\Setting\DocumentNumberingService::class)->getNextNumber('sales_order', $tenantId);
 
             $order = $lead->salesOrders()->create([

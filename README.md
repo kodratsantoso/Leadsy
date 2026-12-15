@@ -4,7 +4,20 @@ Web application for map-based lead discovery, AI-assisted qualification, funnel 
 
 ## Version
 
-Current release: **v1.51.0** — 2026-11-28
+Current release: **v1.52.0** — 2026-12-15
+
+## What's New in v1.52.0 (Zero-Trust Multi-Tenant Isolation Hardening & Lark Base Sync Engine)
+
+- **Zero-Trust Multi-Tenant Data Isolation (Phase 1 – Phase 4):**
+  - *Strict Registered-Email Membership Mandate* — Bahkan SaaS Platform Super Administrator tidak dapat melihat data operasional tenant, mengekspor data, mengakses log audit tenant, mereset password pengguna tenant, maupun melakukan *impersonate* kecuali email login yang digunakan terdaftar aktif pada tenant tersebut (`User::hasRegisteredEmailInTenant()`, `IdentifyTenant`, `PlatformAdminController`, `AuditLogController`, `SessionManagementController`).
+  - *Fail-Closed Tenant Context (`TenantContext::requireTenantId`)* — Menghapus seluruh fallback berbahaya `tenant_id ?? 1` di controller & service (`DocumentNumberingController`, `LeadOrderToCashController`, `LeadGeneratorNewsletterController`, `O2CSettingsController`, `PsBastService`), memblokir mutasi lintas tenant maupun template global, serta memastikan pembersihan `TenantContext` di blok `finally` pada setiap request.
+  - *100% Tenant Model Scoping Coverage* — Menambahkan trait `BelongsToTenant` ke 24 model milik tenant (Integrations, Lark Base, KPI/Revenue Targets, Sales Cadences, Lead Intelligence, Qualification Workflows, Document Number Sequences, WhatsApp Rules, AI Usage Logs) dengan prioritas konfigurasi spesifik tenant sebelum fallback template global read-only.
+  - *Explicit Multi-Tenant Membership (`tenant_memberships`)* — Skema tabel non-destruktif untuk pemberian dan pencabutan akses lintas tenant secara eksplisit tanpa melonggarkan keunikan email pengguna, disertai penyesuaian UI Platform Admin (`/admin/tenants` dan `/admin/tenants/[id]`) dengan banner isolasi Zero-Trust.
+  - *Automated CI Security Regression Gate (`MultiTenantZeroTrustAuditTest`)* — Test otomatis pada CI pipeline yang memverifikasi seluruh model bertabel `tenant_id`, nol fallback `tenant_id ?? 1`, serta skenario pemberian & pencabutan `tenant_memberships`.
+  - *Safe Non-Destructive Backfill & PostgreSQL RLS Session Context* — Migrasi backfill aman untuk baris anak bertenant `NULL`, sinkronisasi GUC PostgreSQL `app.current_tenant_id` via `TenantDatabaseContextService`, dan fungsi SQL `app_current_tenant_id()` sebagai fondasi PostgreSQL Row-Level Security (RLS).
+
+- **Lark Base Bidirectional Pull & Push Engine:**
+  - Memperbaiki sinkronisasi Pull & Push Lark Base (batch upsert/update, pemetaan field kompleks, manajemen token, serta isolasi penuh per tenant).
 
 ## What's New in v1.51.0 (Company News & Business Signals Intelligence, Navigation Auto-Healing & Brand Favicon)
 
