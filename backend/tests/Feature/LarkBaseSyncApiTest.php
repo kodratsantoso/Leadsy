@@ -224,7 +224,47 @@ class LarkBaseSyncApiTest extends TestCase
                 return Http::response(['code' => 0, 'tenant_access_token' => 'tenant-token']);
             }
             if (str_contains($url, '/bitable/v1/apps/app-pull/tables/tbl-pull/fields')) {
-                return Http::response(['code' => 0, 'data' => ['items' => []]]);
+                return Http::response(['code' => 0, 'data' => ['items' => [], 'has_more' => false]]);
+            }
+            if (str_contains($url, '/bitable/v1/apps/app-pull/tables/tbl-pull/records/search')) {
+                static $pageCounter = 0;
+                $pageCounter++;
+                $reqPageSize = 1;
+                if (preg_match('/page_size=(\d+)/', $url, $m)) {
+                    $reqPageSize = (int) $m[1];
+                }
+                $items = [];
+                if ($pageCounter === 1) {
+                    $items[] = [
+                        'record_id' => 'rec-pull-page1',
+                        'fields' => [
+                            'Company Name' => [['text' => 'PT Halaman Satu', 'type' => 'text']],
+                            'Status' => 'Qualified',
+                            'Phone' => '+62 812-3456-7890 / +62 811-9988-7766-5544',
+                        ],
+                    ];
+                } else {
+                    for ($i = 0; $i < min($reqPageSize, 100); $i++) {
+                        $items[] = [
+                            'record_id' => "rec-pull-p{$pageCounter}-{$i}",
+                            'fields' => [
+                                'Company Name' => [['text' => "PT Batch {$pageCounter}-{$i}", 'type' => 'text']],
+                            ],
+                        ];
+                    }
+                }
+
+                return Http::response([
+                    'code' => 0,
+                    'data' => [
+                        'has_more' => true,
+                        'page_token' => 'next-page-token-' . ($pageCounter + 1),
+                        'items' => $items,
+                    ],
+                ]);
+            }
+            if (str_contains($url, '/bitable/v1/apps/app-pull/tables/tbl-pull/records/batch_update')) {
+                return Http::response(['code' => 0, 'data' => ['records' => []]]);
             }
 
             return Http::response(['code' => 0, 'data' => []]);
@@ -293,9 +333,24 @@ class LarkBaseSyncApiTest extends TestCase
         ]);
 
         $this->actingAs($ownerA, 'sanctum')
-            ->postJson("/api/lark/base/mappings/{$twoWayTable->id}/sync", ['direction' => 'pull'])
+            ->postJson("/api/lark/base/mappings/{$twoWayTable->id}/sync", ['direction' => 'pull', 'limit' => 1])
             ->assertOk()
-            ->assertJsonPath('success', true);
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('added_count', 1)
+            ->assertJsonPath('synced_count', 1);
+
+        // Verify PostgreSQL-safe normalization on immediate pull: Status "Qualified" -> "eligible", Phone truncated to 30 chars
+        $pulledPage1 = Lead::where('tenant_id', $tenantA->id)->where('company_name', 'PT Halaman Satu')->first();
+        $this->assertNotNull($pulledPage1);
+        $this->assertSame('eligible', $pulledPage1->qualification_status);
+        $this->assertLessThanOrEqual(30, mb_strlen((string) $pulledPage1->phone));
+
+        // When limit > synchronous window (200) & has_more = true, continuation PullLarkBaseJob is dispatched
+        $this->actingAs($ownerA, 'sanctum')
+            ->postJson("/api/lark/base/mappings/{$twoWayTable->id}/sync", ['direction' => 'pull', 'limit' => 500])
+            ->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('background_continuing', true);
 
         Queue::assertPushed(PullLarkBaseJob::class);
 
@@ -362,5 +417,228 @@ class LarkBaseSyncApiTest extends TestCase
 
         $response->assertOk()
             ->assertJsonPath('data.app_token', 'FMEFb23gYaAOKssYZrDuULT4sJd');
+    }
+
+    public function test_push_sets_user_id_type_for_tenant_user_ids_normalizes_urls_and_deduplicates_updates(): void
+    {
+        $this->withoutMiddleware(CheckPermission::class);
+        Http::preventStrayRequests();
+
+        $capturedCreateUrls = [];
+        $capturedCreateRecords = [];
+        $capturedUpdateRecords = [];
+
+        Http::fake(function (Request $request) use (&$capturedCreateUrls, &$capturedCreateRecords, &$capturedUpdateRecords) {
+            $url = $request->url();
+
+            if (str_contains($url, '/auth/v3/tenant_access_token/internal')) {
+                return Http::response(['code' => 0, 'tenant_access_token' => 'tenant-token']);
+            }
+
+            if (str_contains($url, '/fields')) {
+                return Http::response([
+                    'code' => 0,
+                    'data' => [
+                        'has_more' => false,
+                        'items' => [
+                            ['field_name' => 'Company Name', 'type' => 1, 'ui_type' => 'Text'],
+                            ['field_name' => 'Website', 'type' => 15, 'ui_type' => 'Url'],
+                            ['field_name' => 'Owner/Sales', 'type' => 11, 'ui_type' => 'User'],
+                        ],
+                    ],
+                ]);
+            }
+
+            if (str_contains($url, '/records/batch_create')) {
+                $capturedCreateUrls[] = $url;
+                $records = $request->data()['records'] ?? [];
+                $capturedCreateRecords = array_merge($capturedCreateRecords, $records);
+
+                return Http::response([
+                    'code' => 0,
+                    'data' => [
+                        'records' => array_map(fn ($_, $i) => ['record_id' => 'rec-cr-' . $i], $records, array_keys($records)),
+                    ],
+                ]);
+            }
+
+            if (str_contains($url, '/records/batch_update')) {
+                $records = $request->data()['records'] ?? [];
+                $capturedUpdateRecords = array_merge($capturedUpdateRecords, $records);
+
+                return Http::response([
+                    'code' => 0,
+                    'data' => [
+                        'records' => array_map(fn ($r) => ['record_id' => $r['record_id']], $records),
+                    ],
+                ]);
+            }
+
+            return Http::response(['code' => 0, 'data' => []]);
+        });
+
+        $tenant = Tenant::create(['name' => 'Push Fix Tenant', 'slug' => 'push-fix-tenant', 'status' => 'active']);
+        $user = User::create([
+            'tenant_id' => $tenant->id,
+            'name' => 'Sales User',
+            'email' => 'sales-fix@example.com',
+            'password' => bcrypt('password'),
+            'is_active' => true,
+        ]);
+
+        // LarkSsoService stores tenant user_id (non-ou_ prefix)
+        LarkSsoUser::create([
+            'tenant_id' => $tenant->id,
+            'user_id' => $user->id,
+            'lark_user_id' => '8f3c2a1b',
+            'lark_email' => $user->email,
+            'lark_name' => $user->name,
+        ]);
+
+        $integration = LarkIntegration::create([
+            'tenant_id' => $tenant->id,
+            'app_id' => 'cli_push_fix',
+            'app_secret_encrypted' => encrypt('secret'),
+            'enabled_modules' => ['base' => true],
+            'is_active' => true,
+        ]);
+
+        $baseTable = LarkBaseTable::create([
+            'tenant_id' => $tenant->id,
+            'lark_integration_id' => $integration->id,
+            'app_token' => 'app-fix',
+            'table_id' => 'tbl-fix',
+            'table_name' => 'CRM Fix',
+            'leadsy_entity_type' => 'lead',
+            'sync_direction' => 'two_way',
+            'field_mapping' => [
+                'company_name' => 'Company Name',
+                'website' => 'Website',
+                'owner' => 'Owner/Sales',
+            ],
+            'is_active' => true,
+        ]);
+
+        // Lead 1: schemeless website + owner with tenant user_id + existing record_id
+        Lead::withoutEvents(fn () => Lead::create([
+            'tenant_id' => $tenant->id,
+            'company_name' => 'PT URL Tanpa HTTPS',
+            'website' => 'www.tanpahttps.co.id',
+            'owner_id' => $user->id,
+            'external_id' => 'rec-shared-1',
+            'lark_base_id' => 'app-fix',
+            'lark_table_id' => 'tbl-fix',
+        ]));
+
+        // Lead 2: invalid placeholder website ("-") + duplicate stale external_id (must NOT duplicate in batch_update)
+        Lead::withoutEvents(fn () => Lead::create([
+            'tenant_id' => $tenant->id,
+            'company_name' => 'PT Invalid URL',
+            'website' => '-',
+            'owner_id' => $user->id,
+            'external_id' => 'rec-shared-1',
+            'lark_base_id' => 'app-fix',
+            'lark_table_id' => 'tbl-fix',
+        ]));
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson("/api/lark/base/mappings/{$baseTable->id}/sync", ['direction' => 'push'])
+            ->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('synced_count', 2)
+            ->assertJsonPath('updated_count', 1)
+            ->assertJsonPath('added_count', 1);
+
+        // batch_create must include user_id_type=user_id because lark_user_id is non-ou_
+        $this->assertNotEmpty($capturedCreateUrls);
+        $this->assertStringContainsString('user_id_type=user_id', $capturedCreateUrls[0]);
+
+        // Lead 1 URL auto-prefixed with https://
+        $this->assertCount(1, $capturedUpdateRecords);
+        $updatedFields = (array) $capturedUpdateRecords[0]['fields'];
+        $this->assertSame('https://www.tanpahttps.co.id', $updatedFields['Website']['link'] ?? null);
+
+        // Lead 2 invalid "-" URL dropped instead of causing URLFieldConvFail
+        $this->assertCount(1, $capturedCreateRecords);
+        $createdFields = (array) $capturedCreateRecords[0]['fields'];
+        $this->assertArrayNotHasKey('Website', $createdFields);
+    }
+
+    public function test_pull_unwraps_formula_lookup_values_and_falls_back_to_get_records_on_search_error(): void
+    {
+        $this->withoutMiddleware(CheckPermission::class);
+        Http::preventStrayRequests();
+        Queue::fake();
+
+        Http::fake(function (Request $request) {
+            $url = $request->url();
+            if (str_contains($url, '/auth/v3/tenant_access_token/internal')) {
+                return Http::response(['code' => 0, 'tenant_access_token' => 'tenant-token']);
+            }
+            if (str_contains($url, '/fields')) {
+                return Http::response(['code' => 0, 'data' => ['items' => [], 'has_more' => false]]);
+            }
+            // Simulate /records/search failing -> must fall back to GET /records
+            if (str_contains($url, '/records/search')) {
+                return Http::response(['code' => 99991663, 'msg' => 'search not supported'], 400);
+            }
+            if ($request->method() === 'GET' && str_contains($url, '/records')) {
+                return Http::response([
+                    'code' => 0,
+                    'data' => [
+                        'has_more' => false,
+                        'items' => [
+                            [
+                                'record_id' => 'rec-formula-1',
+                                'fields' => [
+                                    'Company Name' => ['type' => 1, 'value' => [['text' => 'PT Formula Lookup', 'type' => 'text']]],
+                                    'Status' => 'Follow Up',
+                                    'Email' => ['type' => 1, 'value' => [['text' => 'info@formula.co.id', 'type' => 'text']]],
+                                ],
+                            ],
+                        ],
+                    ],
+                ]);
+            }
+
+            return Http::response(['code' => 0, 'data' => []]);
+        });
+
+        $tenant = Tenant::create(['name' => 'Formula Tenant', 'slug' => 'formula-tenant', 'status' => 'active']);
+        $user = User::create([
+            'tenant_id' => $tenant->id,
+            'name' => 'Formula User',
+            'email' => 'formula@example.com',
+            'password' => bcrypt('password'),
+            'is_active' => true,
+        ]);
+        $integration = LarkIntegration::create([
+            'tenant_id' => $tenant->id,
+            'app_id' => 'cli_formula',
+            'app_secret_encrypted' => encrypt('secret'),
+            'enabled_modules' => ['base' => true],
+            'is_active' => true,
+        ]);
+        $baseTable = LarkBaseTable::create([
+            'tenant_id' => $tenant->id,
+            'lark_integration_id' => $integration->id,
+            'app_token' => 'app-formula',
+            'table_id' => 'tbl-formula',
+            'table_name' => 'Formula Table',
+            'leadsy_entity_type' => 'lead',
+            'sync_direction' => 'lark_to_leadsy',
+            'is_active' => true,
+        ]);
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson("/api/lark/base/mappings/{$baseTable->id}/sync", ['direction' => 'pull'])
+            ->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('added_count', 1);
+
+        $lead = Lead::where('tenant_id', $tenant->id)->where('company_name', 'PT Formula Lookup')->first();
+        $this->assertNotNull($lead);
+        $this->assertSame('info@formula.co.id', $lead->email);
+        $this->assertSame('potential', $lead->qualification_status);
     }
 }

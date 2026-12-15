@@ -13,6 +13,7 @@ use App\Services\Lark\LarkAppRegistrationService;
 use App\Services\Lark\LarkBaseService;
 use App\Services\Lark\LarkDriveService;
 use App\Services\Lark\LarkService;
+use App\Support\TenantContext;
 use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -25,8 +26,7 @@ class LarkController extends Controller
      */
     public function getConfig(Request $request)
     {
-        $user = Auth::user();
-        $tenantId = $user->tenant_id;
+        $tenantId = $this->resolveTenantId();
 
         $integration = LarkIntegration::where('tenant_id', $tenantId)->first();
 
@@ -112,8 +112,7 @@ class LarkController extends Controller
             'enabled_modules' => 'array',
         ]);
 
-        $user = Auth::user();
-        $tenantId = $user->tenant_id;
+        $tenantId = $this->resolveTenantId();
 
         $existingIntegration = LarkIntegration::where('tenant_id', $tenantId)->first();
 
@@ -183,8 +182,7 @@ class LarkController extends Controller
      */
     public function testConnection(Request $request)
     {
-        $user = Auth::user();
-        $tenantId = $user->tenant_id;
+        $tenantId = $this->resolveTenantId();
 
         $integration = LarkIntegration::where('tenant_id', $tenantId)->first();
 
@@ -219,8 +217,7 @@ class LarkController extends Controller
             'enabled' => 'required|boolean',
         ]);
 
-        $user = Auth::user();
-        $tenantId = $user->tenant_id;
+        $tenantId = $this->resolveTenantId();
 
         $integration = LarkIntegration::where('tenant_id', $tenantId)->firstOrFail();
 
@@ -247,8 +244,7 @@ class LarkController extends Controller
      */
     public function getSyncHistory(Request $request)
     {
-        $user = Auth::user();
-        $tenantId = $user->tenant_id;
+        $tenantId = $this->resolveTenantId();
 
         $syncs = LarkSync::where('tenant_id', $tenantId)
             ->orderBy('created_at', 'desc')
@@ -264,8 +260,7 @@ class LarkController extends Controller
      */
     public function getEventLog(Request $request)
     {
-        $user = Auth::user();
-        $tenantId = $user->tenant_id;
+        $tenantId = $this->resolveTenantId();
 
         $events = LarkEvent::where('tenant_id', $tenantId)
             ->orderBy('created_at', 'desc')
@@ -339,8 +334,7 @@ class LarkController extends Controller
      */
     public function getStatus(Request $request)
     {
-        $user = Auth::user();
-        $tenantId = $user->tenant_id;
+        $tenantId = $this->resolveTenantId();
 
         $integration = LarkIntegration::where('tenant_id', $tenantId)->first();
 
@@ -382,7 +376,7 @@ class LarkController extends Controller
 
         try {
             $service = new LarkBaseService($this->tenantIntegration());
-            return response()->json($service->listFields($request->app_token, $request->table_id));
+            return response()->json(['items' => $service->listAllFields($request->app_token, $request->table_id)]);
         } catch (\Throwable $e) {
             return response()->json(['success' => false, 'message' => 'Failed to list fields: ' . $this->enhanceErrorMessage($e->getMessage())], 500);
         }
@@ -412,10 +406,10 @@ class LarkController extends Controller
 
     public function getBaseMappings(Request $request)
     {
-        $user = Auth::user();
+        $tenantId = $this->resolveTenantId();
 
         return response()->json([
-            'data' => LarkBaseTable::where('tenant_id', $user->tenant_id)
+            'data' => LarkBaseTable::where('tenant_id', $tenantId)
                 ->withCount('recordMappings')
                 ->orderBy('created_at', 'desc')
                 ->get(),
@@ -519,19 +513,24 @@ class LarkController extends Controller
                 return response()->json(['success' => false, 'message' => 'Push is not allowed for this mapping direction.'], 400);
             }
 
+            $startedAt = microtime(true);
+            $timeBudgetSeconds = 70.0; // Stay safely under Cloudflare 100s & Next.js 120s proxy timeout
+
             if (function_exists('set_time_limit')) {
                 @set_time_limit(180);
             }
 
             try {
-                $fieldDefinitions = $service->listFields($baseTable->app_token, $baseTable->table_id)['items'] ?? [];
+                $fieldDefinitions = $service->listAllFields($baseTable->app_token, $baseTable->table_id);
             } catch (\Throwable $e) {
                 return response()->json(['success' => false, 'message' => 'Failed to fetch base fields: ' . $this->enhanceErrorMessage($e->getMessage())], 500);
             }
 
             $limit = min($request->integer('limit', 500), 3000);
 
-            // Strict multi-tenant isolation: ONLY push leads belonging to this mapping's tenant
+            // Strict multi-tenant isolation: ONLY push leads belonging to this mapping's tenant.
+            // Lean eager-loading (no unused activities/industry; narrow column select on contacts/aiEvaluations)
+            // prevents PHP memory exhaustion on 1,000+ lead pushes.
             $leads = Lead::where('tenant_id', $baseTable->tenant_id)
                 ->where(function ($query) use ($baseTable) {
                     $query->whereNotExists(function ($q) use ($baseTable) {
@@ -554,9 +553,19 @@ class LarkController extends Controller
                         });
                 })
                 ->with([
-                    'industry', 'businessCategory', 'funnelStage',
-                    'owner.larkSsoUser', 'presalesOwner.larkSsoUser', 'csmOwner.larkSsoUser', 'amOwner.larkSsoUser',
-                    'contacts', 'activities', 'aiEvaluations', 'confidentialityAssessment',
+                    'businessCategory:id,name',
+                    'funnelStage:id,name',
+                    'owner:id,name,email',
+                    'owner.larkSsoUser:id,user_id,lark_user_id',
+                    'presalesOwner:id,name,email',
+                    'presalesOwner.larkSsoUser:id,user_id,lark_user_id',
+                    'csmOwner:id,name,email',
+                    'csmOwner.larkSsoUser:id,user_id,lark_user_id',
+                    'amOwner:id,name,email',
+                    'amOwner.larkSsoUser:id,user_id,lark_user_id',
+                    'contacts:id,lead_id,name,phone',
+                    'aiEvaluations' => fn ($q) => $q->select('id', 'lead_id', 'eligibility_reason', 'presales_analysis', 'presales_recommendation')->latest('id'),
+                    'confidentialityAssessment:id,assessable_type,assessable_id,score',
                 ])
                 ->limit($limit)
                 ->get();
@@ -578,11 +587,21 @@ class LarkController extends Controller
                 try {
                     $fields = LarkBaseService::mapLeadToBaseFields($lead, $baseTable->field_mapping ?: LarkBaseService::DEFAULT_LEAD_FIELD_MAPPING, $fieldDefinitions);
 
+                    if (empty($fields)) {
+                        $skipped++;
+                        continue;
+                    }
+
                     $mapping = $existingMappingsByLeadId->get((string) $lead->id);
                     $sameTableExternalId = ($lead->lark_base_id === $baseTable->app_token && $lead->lark_table_id === $baseTable->table_id)
                         ? $lead->external_id
                         : null;
                     $recordId = $mapping ? $mapping->lark_record_id : $sameTableExternalId;
+
+                    // Prevent DuplicateRecordId in Lark batch_update if two leads share a stale external_id
+                    if ($recordId && isset($leadsByLarkRecordId[$recordId])) {
+                        $recordId = null;
+                    }
 
                     if ($recordId) {
                         $updates[] = [
@@ -606,9 +625,18 @@ class LarkController extends Controller
                 }
             }
 
-            // Batch Create in chunks of 500 with per-record fallback on chunk failure
-            foreach (array_chunk($creates, 500) as $chunkIndex => $chunk) {
-                $chunkLeads = array_slice($leadsForCreate, $chunkIndex * 500, count($chunk));
+            $timeBudgetExceeded = false;
+            $systemicErrorMessage = null;
+            $batchChunkSize = 100;
+
+            // Batch Create in chunks of 100 with bounded per-record fallback & systemic fast-abort
+            foreach (array_chunk($creates, $batchChunkSize) as $chunkIndex => $chunk) {
+                if ($systemicErrorMessage !== null || (microtime(true) - $startedAt) >= $timeBudgetSeconds) {
+                    $timeBudgetExceeded = $systemicErrorMessage === null;
+                    break;
+                }
+
+                $chunkLeads = array_slice($leadsForCreate, $chunkIndex * $batchChunkSize, count($chunk));
                 try {
                     $response = $service->batchCreateRecords($baseTable->app_token, $baseTable->table_id, array_values($chunk));
                     $createdRecords = $response['records'] ?? [];
@@ -655,10 +683,27 @@ class LarkController extends Controller
                         ];
                     }
                 } catch (\Throwable $e) {
-                    // Fallback per-record so 1 bad lead never aborts the entire 500-lead batch
+                    if ($this->isSystemicLarkError($e->getMessage())) {
+                        $systemicErrorMessage = $this->enhanceErrorMessage($e->getMessage());
+                        $errors[] = [
+                            'lead_id' => $chunkLeads[0]->id ?? null,
+                            'company_name' => $chunkLeads[0]->company_name ?? null,
+                            'message' => $systemicErrorMessage,
+                        ];
+                        break;
+                    }
+
+                    // Bounded per-record fallback so 1 bad lead isolates cleanly without triggering 504 timeout
+                    $consecutiveFailures = 0;
                     foreach ($chunkLeads as $lead) {
+                        if ((microtime(true) - $startedAt) >= $timeBudgetSeconds) {
+                            $timeBudgetExceeded = true;
+                            break;
+                        }
+
                         $single = $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
                         if ($single['action'] === 'added' || $single['action'] === 'updated') {
+                            $consecutiveFailures = 0;
                             $single['action'] === 'added' ? $added++ : $updated++;
                             $count++;
                             $results[] = [
@@ -670,19 +715,31 @@ class LarkController extends Controller
                                 'reason' => null,
                             ];
                         } else {
+                            $consecutiveFailures++;
+                            $errText = (string) ($single['reason'] ?? $e->getMessage());
                             $errors[] = [
                                 'lead_id' => $lead->id,
                                 'company_name' => $lead->company_name,
-                                'message' => $this->enhanceErrorMessage((string) ($single['reason'] ?? $e->getMessage())),
+                                'message' => $this->enhanceErrorMessage($errText),
                             ];
                             $skipped++;
+
+                            if ($this->isSystemicLarkError($errText) || $consecutiveFailures >= 5) {
+                                $systemicErrorMessage = $this->enhanceErrorMessage($errText);
+                                break;
+                            }
                         }
                     }
                 }
             }
 
-            // Batch Update in chunks of 500 with per-record fallback (handles deleted Lark records via auto-recreate)
-            foreach (array_chunk($updates, 500) as $chunk) {
+            // Batch Update in chunks of 100 with bounded per-record fallback (handles deleted Lark records via auto-recreate)
+            foreach (array_chunk($updates, $batchChunkSize) as $chunk) {
+                if ($systemicErrorMessage !== null || (microtime(true) - $startedAt) >= $timeBudgetSeconds) {
+                    $timeBudgetExceeded = $systemicErrorMessage === null;
+                    break;
+                }
+
                 try {
                     $response = $service->batchUpdateRecords($baseTable->app_token, $baseTable->table_id, $chunk);
                     $updatedRecords = $response['records'] ?? [];
@@ -724,8 +781,24 @@ class LarkController extends Controller
                         ];
                     }
                 } catch (\Throwable $e) {
-                    // Fallback per-record so a single deleted/invalid record_id does not fail the whole batch
+                    if ($this->isSystemicLarkError($e->getMessage())) {
+                        $systemicErrorMessage = $this->enhanceErrorMessage($e->getMessage());
+                        $errors[] = [
+                            'lead_id' => null,
+                            'company_name' => null,
+                            'message' => $systemicErrorMessage,
+                        ];
+                        break;
+                    }
+
+                    // Bounded per-record fallback so a single deleted/invalid record_id does not fail the whole batch or timeout
+                    $consecutiveFailures = 0;
                     foreach ($chunk as $item) {
+                        if ((microtime(true) - $startedAt) >= $timeBudgetSeconds) {
+                            $timeBudgetExceeded = true;
+                            break;
+                        }
+
                         $recId = $item['record_id'] ?? null;
                         $lead = $recId && isset($leadsByLarkRecordId[$recId]) ? $leadsByLarkRecordId[$recId]['lead'] : null;
                         if (! $lead) {
@@ -733,6 +806,7 @@ class LarkController extends Controller
                         }
                         $single = $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
                         if ($single['action'] === 'added' || $single['action'] === 'updated') {
+                            $consecutiveFailures = 0;
                             $single['action'] === 'added' ? $added++ : $updated++;
                             $count++;
                             $results[] = [
@@ -744,26 +818,59 @@ class LarkController extends Controller
                                 'reason' => null,
                             ];
                         } else {
+                            $consecutiveFailures++;
+                            $errText = (string) ($single['reason'] ?? $e->getMessage());
                             $errors[] = [
                                 'lead_id' => $lead->id,
                                 'company_name' => $lead->company_name,
-                                'message' => $this->enhanceErrorMessage((string) ($single['reason'] ?? $e->getMessage())),
+                                'message' => $this->enhanceErrorMessage($errText),
                             ];
                             $skipped++;
+
+                            if ($this->isSystemicLarkError($errText) || $consecutiveFailures >= 5) {
+                                $systemicErrorMessage = $this->enhanceErrorMessage($errText);
+                                break;
+                            }
                         }
                     }
                 }
             }
 
             $baseTable->update(['last_push_at' => now()]);
+
+            $pushMessage = $timeBudgetExceeded
+                ? "Sebagian batch ({$count} dari {$attempted} leads) berhasil di-push. Klik Push lagi untuk melanjutkan sisa leads."
+                : ($errors === []
+                    ? "Berhasil push {$count} leads ke Lark Base ({$added} baru, {$updated} diperbarui)."
+                    : "Push selesai dengan " . count($errors) . " error ({$count} berhasil di-push).");
+
+            return response()->json([
+                'success' => $errors === [],
+                'message' => $pushMessage,
+                'partial' => $timeBudgetExceeded,
+                'synced_count' => $count,
+                'attempted_count' => $attempted,
+                'skipped_count' => $skipped,
+                'added_count' => $added,
+                'updated_count' => $updated,
+                'deleted_count' => $deleted,
+                'failed_count' => count($errors),
+                'error_count' => count($errors),
+                'errors' => array_slice($errors, 0, 10),
+                'results' => array_slice($results, 0, 100),
+            ]);
         } else {
             if (! $baseTable->allowsPull()) {
                 return response()->json(['success' => false, 'message' => 'Pull is not allowed for this mapping direction.'], 400);
             }
 
-            // Pre-flight connectivity & permission check before queuing PullLarkBaseJob
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(180);
+            }
+
+            // Pre-flight connectivity & permission check before pulling
             try {
-                $service->listFields($baseTable->app_token, $baseTable->table_id);
+                $service->listAllFields($baseTable->app_token, $baseTable->table_id);
             } catch (\Throwable $e) {
                 return response()->json([
                     'success' => false,
@@ -771,40 +878,152 @@ class LarkController extends Controller
                 ], 502);
             }
 
-            $limit = $request->integer('limit', 3000);
+            $limit = min($request->integer('limit', 3000), 3000);
+            $startedAt = microtime(true);
+            $syncWindowSeconds = 35.0; // Pull initial pages immediately so UI gets real counts & real errors
+            $syncMaxRecords = min($limit, 200);
+            $pageToken = null;
+            $hasMore = false;
+            $writebackQueue = [];
+            $backgroundContinuing = false;
 
-            \App\Jobs\PullLarkBaseJob::dispatch($baseTable->id, $limit);
+            try {
+                do {
+                    $remaining = max(1, $syncMaxRecords - $attempted);
+                    $records = $service->searchRecords(
+                        $baseTable->app_token,
+                        $baseTable->table_id,
+                        [],
+                        [
+                            'page_size' => min(100, $remaining),
+                            'page_token' => $pageToken,
+                        ],
+                        throwOnError: true
+                    );
 
-            // Return early for pull since it's processed in the background
+                    $fetchedItems = $records['items'] ?? [];
+                    $nextPageToken = $records['page_token'] ?? null;
+                    $hasMore = (bool) ($records['has_more'] ?? false) && $nextPageToken !== $pageToken;
+                    $pageToken = $nextPageToken;
+
+                    foreach ($fetchedItems as $record) {
+                        $recordId = $record['record_id'] ?? null;
+                        if (! $recordId) {
+                            continue;
+                        }
+
+                        $attempted++;
+                        $res = $service->syncRecordToLeadWithResult($baseTable, $recordId, $record, pushBackLeadsyId: false);
+
+                        if ($res['action'] === 'added' || $res['action'] === 'updated') {
+                            $res['action'] === 'added' ? $added++ : $updated++;
+                            $count++;
+                            $results[] = [
+                                'status' => 'success',
+                                'action' => $res['action'],
+                                'lead_id' => $res['lead_id'],
+                                'record_id' => $recordId,
+                                'company_name' => $res['lead']?->company_name,
+                                'reason' => null,
+                            ];
+
+                            if (! empty($res['needs_leadsy_id_writeback']) && ! empty($res['leadsy_id_field']) && ! empty($res['lead_id'])) {
+                                $writebackQueue[] = [
+                                    'record_id' => $recordId,
+                                    'fields' => (object) [$res['leadsy_id_field'] => (string) $res['lead_id']],
+                                ];
+                            }
+                        } elseif ($res['action'] === 'skipped') {
+                            $skipped++;
+                            $results[] = [
+                                'status' => 'skipped',
+                                'action' => 'skipped',
+                                'lead_id' => $res['lead_id'],
+                                'record_id' => $recordId,
+                                'company_name' => null,
+                                'reason' => $res['reason'],
+                            ];
+                        } else {
+                            $errors[] = [
+                                'record_id' => $recordId,
+                                'lead_id' => $res['lead_id'] ?? null,
+                                'company_name' => $res['lead']?->company_name,
+                                'message' => $this->enhanceErrorMessage((string) ($res['reason'] ?? 'Failed to pull record')),
+                            ];
+                        }
+
+                        if ($attempted >= $syncMaxRecords) {
+                            break;
+                        }
+                    }
+
+                    // Flush batched leadsy_id feedback writes
+                    if (! empty($writebackQueue)) {
+                        foreach (array_chunk($writebackQueue, 100) as $wbChunk) {
+                            try {
+                                $service->batchUpdateRecords($baseTable->app_token, $baseTable->table_id, $wbChunk);
+                            } catch (\Throwable $wbErr) {
+                                Log::warning('Lark Base sync pull leadsy_id writeback failed', [
+                                    'table_id' => $baseTable->id,
+                                    'count' => count($wbChunk),
+                                    'error' => $wbErr->getMessage(),
+                                ]);
+                            }
+                        }
+                        $writebackQueue = [];
+                    }
+
+                    if ($hasMore && $pageToken && ($attempted >= $syncMaxRecords || (microtime(true) - $startedAt) >= $syncWindowSeconds)) {
+                        if ($attempted < $limit) {
+                            \App\Jobs\PullLarkBaseJob::dispatch($baseTable->id, $limit, $pageToken, $attempted);
+                            $backgroundContinuing = true;
+                        }
+                        break;
+                    }
+                } while ($hasMore && $pageToken && $attempted < $syncMaxRecords);
+            } catch (\Throwable $e) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Failed to pull records from Lark Base: ' . $this->enhanceErrorMessage($e->getMessage()),
+                    'synced_count' => $count,
+                    'attempted_count' => $attempted,
+                    'skipped_count' => $skipped,
+                    'added_count' => $added,
+                    'updated_count' => $updated,
+                    'deleted_count' => $deleted,
+                    'failed_count' => count($errors) + 1,
+                    'error_count' => count($errors) + 1,
+                    'errors' => array_slice(array_merge($errors, [['message' => $this->enhanceErrorMessage($e->getMessage())]]), 0, 10),
+                    'results' => array_slice($results, 0, 100),
+                ], 502);
+            }
+
+            $baseTable->update(['last_pull_at' => now()]);
+
+            $pullMessage = $backgroundContinuing
+                ? "Batch awal ({$count} leads: {$added} baru, {$updated} diperbarui) selesai di-pull. Sisa halaman sedang dilanjutkan otomatis di background."
+                : ($attempted === 0
+                    ? 'Tidak ada record yang ditemukan pada tabel Lark Base ini.'
+                    : ($errors === []
+                        ? "Pull selesai: {$count} leads tersinkron ({$added} baru, {$updated} diperbarui, {$skipped} dilewati)."
+                        : "Pull selesai dengan " . count($errors) . " error ({$count} berhasil, {$skipped} dilewati)."));
+
             return response()->json([
-                'success' => true,
-                'message' => 'Lark Base pull synchronization started in the background.',
-                'synced_count' => 0,
-                'attempted_count' => 0,
-                'skipped_count' => 0,
-                'added_count' => 0,
-                'updated_count' => 0,
-                'deleted_count' => 0,
-                'failed_count' => 0,
-                'error_count' => 0,
-                'errors' => [],
-                'results' => [],
+                'success' => $errors === [],
+                'message' => $pullMessage,
+                'background_continuing' => $backgroundContinuing,
+                'synced_count' => $count,
+                'attempted_count' => $attempted,
+                'skipped_count' => $skipped,
+                'added_count' => $added,
+                'updated_count' => $updated,
+                'deleted_count' => $deleted,
+                'failed_count' => count($errors),
+                'error_count' => count($errors),
+                'errors' => array_slice($errors, 0, 10),
+                'results' => array_slice($results, 0, 100),
             ]);
         }
-
-        return response()->json([
-            'success' => $errors === [],
-            'synced_count' => $count,
-            'attempted_count' => $attempted,
-            'skipped_count' => $skipped,
-            'added_count' => $added,
-            'updated_count' => $updated,
-            'deleted_count' => $deleted,
-            'failed_count' => count($errors),
-            'error_count' => count($errors),
-            'errors' => array_slice($errors, 0, 5),
-            'results' => array_slice($results, 0, 100),
-        ]);
     }
 
     public function getMeetingSummaryMapping(Request $request)
@@ -979,18 +1198,46 @@ class LarkController extends Controller
         ]);
     }
 
+    private function resolveTenantId(): int
+    {
+        return TenantContext::requireTenantId(Auth::user());
+    }
+
     private function tenantIntegration(): LarkIntegration
     {
-        $user = Auth::user();
+        $tenantId = $this->resolveTenantId();
 
-        return LarkIntegration::where('tenant_id', $user->tenant_id)
+        return LarkIntegration::where('tenant_id', $tenantId)
             ->where('is_active', true)
             ->firstOrFail();
     }
 
     private function authorizeTenantTable(LarkBaseTable $baseTable): void
     {
-        abort_unless($baseTable->tenant_id === Auth::user()->tenant_id, 404);
+        abort_unless((int) $baseTable->tenant_id === $this->resolveTenantId(), 404);
+    }
+
+    private function isSystemicLarkError(string $message): bool
+    {
+        $msg = strtolower($message);
+        foreach ([
+            'permission',
+            'unauthorized',
+            'forbidden',
+            'access token',
+            'notexist',
+            'app_token',
+            'table not found',
+            'fieldnamenotfound',
+            'userfieldconvfail',
+            'rolepermnotallow',
+        ] as $needle) {
+            if (str_contains($msg, $needle)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function enhanceErrorMessage(string $message): string

@@ -94,6 +94,147 @@ class LarkBaseService extends LarkService
     }
 
     /**
+     * Fetch all field definitions across all pages (handles tables with >100 fields).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function listAllFields(string $appToken, string $tableId): array
+    {
+        $items = [];
+        $pageToken = null;
+        $maxPages = 20;
+
+        for ($page = 0; $page < $maxPages; $page++) {
+            $query = ['page_size' => 100];
+            if ($pageToken) {
+                $query['page_token'] = $pageToken;
+            }
+
+            $response = $this->listFields($appToken, $tableId, $query);
+            $pageItems = $response['items'] ?? [];
+            if (is_array($pageItems)) {
+                $items = array_merge($items, $pageItems);
+            }
+
+            $hasMore = (bool) ($response['has_more'] ?? false);
+            $pageToken = $response['page_token'] ?? null;
+            if (! $hasMore || ! $pageToken) {
+                break;
+            }
+        }
+
+        return $items;
+    }
+
+    /**
+     * Detect the Lark user_id_type required by Person (User) field values in a fields map.
+     * Lark Bitable defaults to `open_id` (`ou_...`), whereas LarkSsoService often stores
+     * tenant `user_id` values. Passing the matching `user_id_type` prevents UserFieldConvFail.
+     */
+    public static function detectUserIdTypeFromFields(array $fields): ?string
+    {
+        $counts = ['open_id' => 0, 'union_id' => 0, 'user_id' => 0];
+
+        foreach ($fields as $value) {
+            if (! is_array($value) || ! isset($value[0]) || ! is_array($value[0]) || ! array_key_exists('id', $value[0])) {
+                continue;
+            }
+
+            foreach ($value as $person) {
+                $id = is_array($person) ? trim((string) ($person['id'] ?? '')) : '';
+                if ($id === '') {
+                    continue;
+                }
+                $counts[self::classifyLarkUserIdType($id)]++;
+            }
+        }
+
+        arsort($counts);
+        $topType = array_key_first($counts);
+
+        return ($topType !== null && $counts[$topType] > 0) ? $topType : null;
+    }
+
+    /**
+     * Detect the dominant Lark user_id_type across a batch of records and strip any
+     * incompatible mixed-type Person entries so one mismatched user never fails a batch.
+     *
+     * @return array{0: array<int, array<string, mixed>>, 1: ?string}
+     */
+    public static function alignBatchRecordsUserIdType(array $records): array
+    {
+        $counts = ['open_id' => 0, 'union_id' => 0, 'user_id' => 0];
+
+        foreach ($records as $record) {
+            $fields = is_object($record['fields'] ?? null)
+                ? (array) $record['fields']
+                : (is_array($record['fields'] ?? null) ? $record['fields'] : []);
+
+            foreach ($fields as $value) {
+                if (! is_array($value) || ! isset($value[0]) || ! is_array($value[0]) || ! array_key_exists('id', $value[0])) {
+                    continue;
+                }
+                foreach ($value as $person) {
+                    $id = is_array($person) ? trim((string) ($person['id'] ?? '')) : '';
+                    if ($id !== '') {
+                        $counts[self::classifyLarkUserIdType($id)]++;
+                    }
+                }
+            }
+        }
+
+        arsort($counts);
+        $dominantType = array_key_first($counts);
+        if ($dominantType === null || $counts[$dominantType] === 0) {
+            return [$records, null];
+        }
+
+        $hasMixed = count(array_filter($counts, fn (int $c) => $c > 0)) > 1;
+        if (! $hasMixed) {
+            return [$records, $dominantType];
+        }
+
+        // Remove only incompatible minority Person entries so the batch stays valid
+        foreach ($records as &$record) {
+            $wasObject = is_object($record['fields'] ?? null);
+            $fields = $wasObject ? (array) $record['fields'] : (array) ($record['fields'] ?? []);
+
+            foreach ($fields as $fieldName => $value) {
+                if (! is_array($value) || ! isset($value[0]) || ! is_array($value[0]) || ! array_key_exists('id', $value[0])) {
+                    continue;
+                }
+                $filtered = array_values(array_filter($value, function ($person) use ($dominantType) {
+                    $id = is_array($person) ? trim((string) ($person['id'] ?? '')) : '';
+
+                    return $id !== '' && self::classifyLarkUserIdType($id) === $dominantType;
+                }));
+                if (empty($filtered)) {
+                    unset($fields[$fieldName]);
+                } else {
+                    $fields[$fieldName] = $filtered;
+                }
+            }
+
+            $record['fields'] = $wasObject ? (object) $fields : $fields;
+        }
+        unset($record);
+
+        return [$records, $dominantType];
+    }
+
+    private static function classifyLarkUserIdType(string $id): string
+    {
+        if (str_starts_with($id, 'ou_')) {
+            return 'open_id';
+        }
+        if (str_starts_with($id, 'on_')) {
+            return 'union_id';
+        }
+
+        return 'user_id';
+    }
+
+    /**
      * Create record in Lark Base table
      */
     public function createRecord(
@@ -119,8 +260,10 @@ class LarkBaseService extends LarkService
             $payload = [
                 'fields' => $fields,
             ];
+            $userIdType = self::detectUserIdTypeFromFields($fields);
+            $query = $userIdType ? ['user_id_type' => $userIdType] : [];
 
-            $response = $this->request('POST', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records", $payload);
+            $response = $this->request('POST', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records", $payload, $query);
 
             $sync->update([
                 'lark_entity_id' => $response['record']['record_id'] ?? null,
@@ -172,8 +315,10 @@ class LarkBaseService extends LarkService
             $payload = [
                 'fields' => $fields,
             ];
+            $userIdType = self::detectUserIdTypeFromFields($fields);
+            $query = $userIdType ? ['user_id_type' => $userIdType] : [];
 
-            $response = $this->request('PUT', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records/{$recordId}", $payload);
+            $response = $this->request('PUT', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records/{$recordId}", $payload, $query);
 
             $sync->markSuccessful($response);
 
@@ -323,6 +468,26 @@ class LarkBaseService extends LarkService
 
             return $response;
         } catch (Exception $e) {
+            // If POST /records/search fails on empty filter payload (e.g. legacy scope/endpoint error),
+            // attempt safe fallback to GET /records so Pull remains resilient across Lark API versions.
+            if (empty($payload)) {
+                try {
+                    Log::warning('Lark /records/search failed; attempting GET /records fallback', [
+                        'base_id' => $baseId,
+                        'table_id' => $tableId,
+                        'search_error' => $e->getMessage(),
+                    ]);
+
+                    return $this->getRecords($baseId, $tableId, $query);
+                } catch (Exception $fallbackErr) {
+                    Log::error('Lark GET /records fallback also failed', [
+                        'base_id' => $baseId,
+                        'table_id' => $tableId,
+                        'error' => $fallbackErr->getMessage(),
+                    ]);
+                }
+            }
+
             Log::error('Failed to search Lark Base records', [
                 'base_id' => $baseId,
                 'table_id' => $tableId,
@@ -347,8 +512,10 @@ class LarkBaseService extends LarkService
         array $records
     ): array {
         try {
-            $payload = ['records' => $records];
-            $response = $this->request('POST', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records/batch_create", $payload);
+            [$alignedRecords, $userIdType] = self::alignBatchRecordsUserIdType($records);
+            $payload = ['records' => $alignedRecords];
+            $query = $userIdType ? ['user_id_type' => $userIdType] : [];
+            $response = $this->request('POST', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records/batch_create", $payload, $query);
             return $response;
         } catch (Exception $e) {
             Log::error('Failed to batch create Lark Base records', [
@@ -370,8 +537,10 @@ class LarkBaseService extends LarkService
         array $records
     ): array {
         try {
-            $payload = ['records' => $records];
-            $response = $this->request('POST', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records/batch_update", $payload);
+            [$alignedRecords, $userIdType] = self::alignBatchRecordsUserIdType($records);
+            $payload = ['records' => $alignedRecords];
+            $query = $userIdType ? ['user_id_type' => $userIdType] : [];
+            $response = $this->request('POST', "/bitable/v1/apps/{$baseId}/tables/{$tableId}/records/batch_update", $payload, $query);
             return $response;
         } catch (Exception $e) {
             Log::error('Failed to batch update Lark Base records', [
@@ -419,7 +588,7 @@ class LarkBaseService extends LarkService
 
                 if (empty($fieldDefinitions)) {
                     try {
-                        $fieldDefinitions = $this->listFields($baseTable->app_token, $baseTable->table_id)['items'] ?? [];
+                        $fieldDefinitions = $this->listAllFields($baseTable->app_token, $baseTable->table_id);
                     } catch (\Exception $e) {
                         Log::warning('Failed to list Lark Base fields during upsert', ['error' => $e->getMessage()]);
                     }
@@ -430,6 +599,15 @@ class LarkBaseService extends LarkService
                     $baseTable->field_mapping ?: self::DEFAULT_LEAD_FIELD_MAPPING,
                     $fieldDefinitions
                 );
+
+                if (empty($fields)) {
+                    return [
+                        'action' => 'skipped',
+                        'mapping' => null,
+                        'record_id' => null,
+                        'reason' => 'No mapped Lark Base fields have non-empty values for this lead.',
+                    ];
+                }
                 $mapping = LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
                     ->where('leadsy_entity_type', 'lead')
                     ->where('leadsy_entity_id', (string) $lead->id)
@@ -677,6 +855,27 @@ class LarkBaseService extends LarkService
                         unset($attributes['lead_score']);
                     } else {
                         $attributes['lead_score'] = max(0, min(100, (int) round((float) $attributes['lead_score'])));
+                    }
+                }
+
+                // Sanitize qualification_status to PostgreSQL CHECK constraint enum values
+                // ('pending', 'eligible', 'potential', 'not_eligible') so arbitrary Lark labels never crash Pull
+                if (array_key_exists('qualification_status', $attributes)) {
+                    $normalizedStatus = self::normalizeQualificationStatus($attributes['qualification_status']);
+                    if ($normalizedStatus !== null) {
+                        $attributes['qualification_status'] = $normalizedStatus;
+                    } else {
+                        unset($attributes['qualification_status']);
+                    }
+                }
+
+                // Enforce PostgreSQL VARCHAR length limits safely (leads.phone is VARCHAR(30), others VARCHAR(255))
+                if (isset($attributes['phone']) && is_scalar($attributes['phone'])) {
+                    $attributes['phone'] = mb_substr(trim((string) $attributes['phone']), 0, 30);
+                }
+                foreach (['company_name', 'brand', 'website', 'email', 'business_category', 'external_place_id'] as $strCol) {
+                    if (isset($attributes[$strCol]) && is_scalar($attributes[$strCol])) {
+                        $attributes[$strCol] = mb_substr(trim((string) $attributes[$strCol]), 0, 255);
                     }
                 }
 
@@ -1077,7 +1276,20 @@ class LarkBaseService extends LarkService
 
         if ($type === 15 || $uiType === 'Url') {
             $url = trim(self::stringifyBaseScalar($value));
-            if ($url === '') {
+            if ($url === '' || in_array(mb_strtolower($url), ['-', 'n/a', 'na', 'none', 'null'], true)) {
+                return null;
+            }
+
+            // Lark Bitable strictly requires an http:// or https:// scheme on Url fields (avoids URLFieldConvFail)
+            if (! preg_match('#^https?://#i', $url)) {
+                if (preg_match('#^[a-z0-9.-]+\.[a-z]{2,}(/.*)?$#i', $url)) {
+                    $url = 'https://' . $url;
+                } else {
+                    return null;
+                }
+            }
+
+            if (! filter_var($url, FILTER_VALIDATE_URL)) {
                 return null;
             }
 
@@ -1085,6 +1297,12 @@ class LarkBaseService extends LarkService
                 'link' => $url,
                 'text' => $url,
             ];
+        }
+
+        if ($type === 13 || $uiType === 'Phone') {
+            $phone = trim(self::stringifyBaseScalar($value));
+
+            return $phone !== '' ? $phone : null;
         }
 
         if ($type === 17 || $uiType === 'Attachment') {
@@ -1234,6 +1452,30 @@ class LarkBaseService extends LarkService
             ->all();
     }
 
+    /**
+     * Normalize arbitrary Lark Base status labels to PostgreSQL's strict
+     * leads.qualification_status enum ('pending', 'eligible', 'potential', 'not_eligible').
+     */
+    private static function normalizeQualificationStatus(mixed $raw): ?string
+    {
+        if (! is_scalar($raw)) {
+            return null;
+        }
+
+        $key = preg_replace('/[\s\-]+/', '_', mb_strtolower(trim((string) $raw)));
+        if ($key === '' || $key === null) {
+            return null;
+        }
+
+        return match ($key) {
+            'pending', 'new', 'open', 'draft', 'unqualified', 'baru' => 'pending',
+            'eligible', 'qualified', 'approved', 'yes', 'pass', 'passed', 'layak' => 'eligible',
+            'potential', 'warm', 'hot', 'follow_up', 'followup', 'contacted', 'proposal', 'negotiation', 'need_review', 'review', 'potensial' => 'potential',
+            'not_eligible', 'noteligible', 'ineligible', 'disqualified', 'rejected', 'lost', 'no', 'invalid', 'tidak_layak' => 'not_eligible',
+            default => null,
+        };
+    }
+
     private static function normalizeBaseValue($value)
     {
         if ($value === null || $value === '' || $value === []) {
@@ -1241,6 +1483,11 @@ class LarkBaseService extends LarkService
         }
 
         if (is_array($value)) {
+            // Lark /records/search wraps Formula & Lookup fields as {"type": 1, "value": [...]}
+            if (array_key_exists('value', $value) && (array_key_exists('type', $value) || count($value) <= 2)) {
+                return self::normalizeBaseValue($value['value']);
+            }
+
             // Lark URL object: { "link": "https://...", "text": "..." }
             if (array_key_exists('link', $value) && is_string($value['link']) && trim($value['link']) !== '') {
                 return trim($value['link']);

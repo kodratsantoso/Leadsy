@@ -2,9 +2,10 @@
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Command;
-use App\Models\LarkBaseTable;
 use App\Jobs\PullLarkBaseJob;
+use App\Models\LarkBaseTable;
+use App\Support\TenantContext;
+use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
 
 class SyncLarkBaseCommand extends Command
@@ -28,7 +29,9 @@ class SyncLarkBaseCommand extends Command
      */
     public function handle(): int
     {
-        $tables = LarkBaseTable::where('is_active', true)->get();
+        $tables = TenantContext::withoutTenantScope(
+            fn () => LarkBaseTable::where('is_active', true)->get()
+        );
         $count = 0;
 
         foreach ($tables as $table) {

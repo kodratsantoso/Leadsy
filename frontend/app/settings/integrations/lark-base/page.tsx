@@ -36,7 +36,7 @@ type LeadChannelOption = { id: number; name: string; slug: string; is_active: bo
 type LeadSourceOption = { id: number; name: string; slug: string; is_active: boolean; channels?: LeadChannelOption[] };
 type LarkBaseSyncDirection = "push" | "pull";
 type LarkBaseSyncResultItem = { status: "success" | "skipped" | "failed"; action: "added" | "updated" | "deleted" | "skipped" | "failed"; lead_id?: number | string | null; record_id?: string | null; lark_record_id?: string | null; company_name?: string | null; reason?: string | null; };
-type LarkBaseSyncResult = { success: boolean; message?: string; synced_count: number; attempted_count: number; skipped_count: number; added_count: number; updated_count: number; deleted_count: number; failed_count: number; error_count: number; errors?: { message?: string; company_name?: string; record_id?: string | null; lead_id?: number | string | null }[]; results?: LarkBaseSyncResultItem[]; };
+type LarkBaseSyncResult = { success: boolean; message?: string; partial?: boolean; background_continuing?: boolean; synced_count: number; attempted_count: number; skipped_count: number; added_count: number; updated_count: number; deleted_count: number; failed_count: number; error_count: number; errors?: { message?: string; company_name?: string; record_id?: string | null; lead_id?: number | string | null }[]; results?: LarkBaseSyncResultItem[]; };
 type LarkBaseSyncDialogState = { open: boolean; status: "running" | "success" | "failed"; direction: LarkBaseSyncDirection; mappingName: string; result?: LarkBaseSyncResult; error?: string; };
 
 const LEADSY_LEAD_FIELDS = [
@@ -1053,57 +1053,84 @@ export default function LarkBaseSettingsPage() {
 
           {baseSyncDialog.status === "success" && baseSyncDialog.result && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 text-emerald-600">
+              <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400">
                 <Check className="h-5 w-5" />
                 <span className="font-medium">
-                  {baseSyncDialog.direction === "pull" ? "Sync started successfully" : "Sync completed successfully"}
+                  {baseSyncDialog.result.background_continuing
+                    ? "Batch awal berhasil — sisa halaman dilanjutkan di background"
+                    : baseSyncDialog.result.partial
+                    ? "Sebagian batch berhasil di-push"
+                    : "Sync completed successfully"}
                 </span>
               </div>
-              
-              {baseSyncDialog.direction === "pull" ? (
-                <div className="rounded-lg border p-4 text-sm text-muted-foreground">
-                  {baseSyncDialog.result.message || "Lark Base pull synchronization is running in the background. Your leads will be updated shortly."}
+
+              {baseSyncDialog.result.message && (
+                <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+                  {baseSyncDialog.result.message}
                 </div>
-              ) : (
-                <>
-                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                    <div className="rounded-lg border p-3">
-                      <div className="text-2xl font-bold">{baseSyncDialog.result.synced_count}</div>
-                      <div className="text-xs text-muted-foreground">Synced</div>
-                    </div>
-                    <div className="rounded-lg border p-3">
-                      <div className="text-2xl font-bold">{baseSyncDialog.result.added_count}</div>
-                      <div className="text-xs text-muted-foreground">Added</div>
-                    </div>
-                    <div className="rounded-lg border p-3">
-                      <div className="text-2xl font-bold">{baseSyncDialog.result.updated_count}</div>
-                      <div className="text-xs text-muted-foreground">Updated</div>
-                    </div>
-                    <div className="rounded-lg border p-3">
-                      <div className="text-2xl font-bold">{baseSyncDialog.result.skipped_count}</div>
-                      <div className="text-xs text-muted-foreground">Skipped</div>
-                    </div>
-                  </div>
-                  {baseSyncDialog.result.failed_count > 0 && (
-                    <div className="rounded-lg bg-orange-500/10 p-3 text-sm text-orange-600">
-                      {baseSyncDialog.result.failed_count} records failed to sync. {baseSyncDialog.result.errors?.[0]?.message}
-                    </div>
-                  )}
-                </>
+              )}
+
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                <div className="rounded-lg border p-3">
+                  <div className="text-2xl font-bold">{baseSyncDialog.result.synced_count}</div>
+                  <div className="text-xs text-muted-foreground">Synced</div>
+                </div>
+                <div className="rounded-lg border p-3">
+                  <div className="text-2xl font-bold">{baseSyncDialog.result.added_count}</div>
+                  <div className="text-xs text-muted-foreground">Added</div>
+                </div>
+                <div className="rounded-lg border p-3">
+                  <div className="text-2xl font-bold">{baseSyncDialog.result.updated_count}</div>
+                  <div className="text-xs text-muted-foreground">Updated</div>
+                </div>
+                <div className="rounded-lg border p-3">
+                  <div className="text-2xl font-bold">{baseSyncDialog.result.skipped_count}</div>
+                  <div className="text-xs text-muted-foreground">Skipped</div>
+                </div>
+              </div>
+              {baseSyncDialog.result.failed_count > 0 && (
+                <div className="rounded-lg bg-orange-500/10 p-3 text-sm text-orange-600 dark:text-orange-400">
+                  {baseSyncDialog.result.failed_count} records failed to sync. {baseSyncDialog.result.errors?.[0]?.message}
+                </div>
               )}
             </div>
           )}
 
           {baseSyncDialog.status === "failed" && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 text-red-600">
+              <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
                 <X className="h-5 w-5" />
                 <span className="font-medium">Sync failed</span>
               </div>
-              <p className="text-sm text-red-600/80">{baseSyncDialog.error}</p>
-              
-              {baseSyncDialog.result && (
-                <div className="mt-4 rounded-lg bg-red-500/10 p-4 text-sm text-red-600">
+              {(baseSyncDialog.error || baseSyncDialog.result?.message) && (
+                <p className="text-sm text-red-600/90 dark:text-red-400/90">
+                  {baseSyncDialog.error || baseSyncDialog.result?.message}
+                </p>
+              )}
+
+              {baseSyncDialog.result && baseSyncDialog.result.attempted_count > 0 && (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div className="rounded-lg border p-2.5">
+                    <div className="text-xl font-bold">{baseSyncDialog.result.synced_count}</div>
+                    <div className="text-xs text-muted-foreground">Synced</div>
+                  </div>
+                  <div className="rounded-lg border p-2.5">
+                    <div className="text-xl font-bold">{baseSyncDialog.result.added_count}</div>
+                    <div className="text-xs text-muted-foreground">Added</div>
+                  </div>
+                  <div className="rounded-lg border p-2.5">
+                    <div className="text-xl font-bold">{baseSyncDialog.result.updated_count}</div>
+                    <div className="text-xs text-muted-foreground">Updated</div>
+                  </div>
+                  <div className="rounded-lg border p-2.5">
+                    <div className="text-xl font-bold text-red-600 dark:text-red-400">{baseSyncDialog.result.failed_count}</div>
+                    <div className="text-xs text-muted-foreground">Failed</div>
+                  </div>
+                </div>
+              )}
+
+              {baseSyncDialog.result && (baseSyncDialog.result.errors?.length || 0) > 0 && (
+                <div className="mt-4 rounded-lg bg-red-500/10 p-4 text-sm text-red-600 dark:text-red-400">
                   <p className="font-semibold">Errors ({baseSyncDialog.result.error_count}):</p>
                   <ul className="mt-2 list-inside list-disc space-y-1">
                     {baseSyncDialog.result.errors?.slice(0, 5).map((e, i) => (

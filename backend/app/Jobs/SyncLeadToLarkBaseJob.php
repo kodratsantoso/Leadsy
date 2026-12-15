@@ -49,7 +49,7 @@ class SyncLeadToLarkBaseJob implements ShouldQueue
                 }
                 $fieldDefinitions = [];
                 try {
-                    $fieldDefinitions = $larkBaseService->listFields($baseTable->app_token, $baseTable->table_id)['items'] ?? [];
+                    $fieldDefinitions = $larkBaseService->listAllFields($baseTable->app_token, $baseTable->table_id);
                 } catch (\Exception $e) {
                     // proceed without exact definitions
                 }

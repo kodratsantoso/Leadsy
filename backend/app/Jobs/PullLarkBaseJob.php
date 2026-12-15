@@ -44,7 +44,7 @@ class PullLarkBaseJob implements ShouldQueue
     public function handle(): void
     {
         $startedAt = microtime(true);
-        $baseTable = LarkBaseTable::find($this->baseTableId);
+        $baseTable = TenantContext::withoutTenantScope(fn () => LarkBaseTable::find($this->baseTableId));
         if (! $baseTable || ! $baseTable->is_active || ! $baseTable->allowsPull()) {
             return;
         }
@@ -77,8 +77,9 @@ class PullLarkBaseJob implements ShouldQueue
                 );
 
                 $fetchedItems = $records['items'] ?? [];
-                $pageToken = $records['page_token'] ?? null;
-                $hasMore = (bool) ($records['has_more'] ?? false);
+                $nextPageToken = $records['page_token'] ?? null;
+                $hasMore = (bool) ($records['has_more'] ?? false) && $nextPageToken !== $pageToken;
+                $pageToken = $nextPageToken;
 
                 foreach ($fetchedItems as $record) {
                     $recordId = $record['record_id'] ?? null;
@@ -109,7 +110,7 @@ class PullLarkBaseJob implements ShouldQueue
 
                 // Flush batched leadsy_id feedback updates per page (1 API call instead of up to 200)
                 if (! empty($writebackQueue)) {
-                    foreach (array_chunk($writebackQueue, 200) as $wbChunk) {
+                    foreach (array_chunk($writebackQueue, 100) as $wbChunk) {
                         try {
                             $service->batchUpdateRecords($baseTable->app_token, $baseTable->table_id, $wbChunk);
                         } catch (\Throwable $wbErr) {
@@ -125,11 +126,14 @@ class PullLarkBaseJob implements ShouldQueue
 
                 // Time-budget guard: hand off remaining pages to a fresh job before Horizon timeout (240s)
                 if ($pageToken && $hasMore && $processed < $this->limit && (microtime(true) - $startedAt) >= 165.0) {
+                    $baseTable->update(['last_pull_at' => now()]);
                     self::dispatch($baseTable->id, $this->limit, $pageToken, $processed);
 
                     return;
                 }
             } while ($pageToken && $hasMore && $processed < $this->limit);
+
+            $baseTable->update(['last_pull_at' => now()]);
         });
     }
 }

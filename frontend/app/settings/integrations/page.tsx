@@ -1033,8 +1033,8 @@ function IntegrationsSettingsContent() {
         return;
       }
 
-      setSuccessMsg(`Sync complete: ${data.synced_count || 0}/${data.attempted_count || 0} records`);
-      setTimeout(() => setSuccessMsg(''), 4000);
+      setSuccessMsg(data.message || `Sync complete: ${data.synced_count || 0}/${data.attempted_count || 0} records`);
+      setTimeout(() => setSuccessMsg(''), 5000);
     },
     onError: (error: any, variables) => {
       setBaseSyncDialog({
@@ -3056,6 +3056,12 @@ function IntegrationsSettingsContent() {
 
           {baseSyncDialog.status !== "running" && baseSyncDialog.result ? (
             <>
+              {(baseSyncDialog.result as any)?.message ? (
+                <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+                  {(baseSyncDialog.result as any).message}
+                </div>
+              ) : null}
+
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                 {[
                   { label: "Attempted", value: baseSyncDialog.result?.attempted_count || 0 },

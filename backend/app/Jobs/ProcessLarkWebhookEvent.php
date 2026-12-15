@@ -128,23 +128,25 @@ class ProcessLarkWebhookEvent implements ShouldQueue
             return;
         }
 
-        $baseTable = LarkBaseTable::where('tenant_id', $this->event->tenant_id)
-            ->where('app_token', $appToken)
-            ->where('table_id', $tableId)
-            ->where('is_active', true)
-            ->first();
+        \App\Support\TenantContext::withTenant((int) $this->event->tenant_id, function () use ($recordId, $appToken, $tableId, $data) {
+            $baseTable = LarkBaseTable::where('tenant_id', $this->event->tenant_id)
+                ->where('app_token', $appToken)
+                ->where('table_id', $tableId)
+                ->where('is_active', true)
+                ->first();
 
-        if (! $baseTable || ! $baseTable->allowsPull()) {
-            return;
-        }
+            if (! $baseTable || ! $baseTable->allowsPull()) {
+                return;
+            }
 
-        $service = new LarkBaseService($baseTable->larkIntegration);
-        $lead = $service->syncRecordToLead($baseTable, $recordId, $data['record'] ?? null);
+            $service = new LarkBaseService($baseTable->larkIntegration);
+            $lead = $service->syncRecordToLead($baseTable, $recordId, $data['record'] ?? null);
 
-        Log::info('Lark Base record synced to Leadsy', [
-            'event_id' => $this->event->id,
-            'record_id' => $recordId,
-            'lead_id' => $lead?->id,
-        ]);
+            Log::info('Lark Base record synced to Leadsy', [
+                'event_id' => $this->event->id,
+                'record_id' => $recordId,
+                'lead_id' => $lead?->id,
+            ]);
+        });
     }
 }
