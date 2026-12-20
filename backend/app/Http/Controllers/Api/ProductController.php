@@ -283,13 +283,17 @@ class ProductController extends Controller
             ], 422);
         }
 
-        $pdfPath = null;
-        if ($pdfFile) {
-            $pdfPath = $pdfFile->store('temp_ai_uploads', 'local');
-        }
-
         $availableCategories = $this->loadAvailableCategories();
         $jobId = (string) Str::uuid();
+
+        $pdfPath = null;
+        if ($pdfFile) {
+            $pdfBytes = file_get_contents($pdfFile->getRealPath());
+            if ($pdfBytes !== false) {
+                Cache::put("product_ai_pdf_{$jobId}", base64_encode($pdfBytes), 900);
+            }
+            $pdfPath = $pdfFile->store('temp_ai_uploads', 'local');
+        }
 
         Cache::put("product_ai_job_{$jobId}", [
             'status' => 'processing',

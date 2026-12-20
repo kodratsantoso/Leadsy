@@ -79,7 +79,9 @@ class ProductSpecificationComparisonService
             ];
         } else {
             // Make AI Call
-            $response = Http::withHeaders(['Content-Type' => 'application/json'])
+            $response = Http::timeout(60)
+                ->connectTimeout(10)
+                ->withHeaders(['Content-Type' => 'application/json'])
                 ->post("https://generativelanguage.googleapis.com/v1beta/models/{$route->aiModel->name}:generateContent?key={$apiKey}", [
                     'contents' => [
                         ['parts' => [['text' => $prompt]]]

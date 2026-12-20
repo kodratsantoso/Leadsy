@@ -32,24 +32,49 @@ class ProductScrapingService
         ]);
 
         try {
-            // Very simple HTTP scrape (In a real app, maybe use Puppeteer/Browsershot for JS rendered sites)
-            $response = Http::timeout(30)->get($product->website_url);
-            
-            if (!$response->successful()) {
-                throw new Exception("HTTP request failed with status: " . $response->status());
+            $targetUrl = trim($product->website_url);
+            if (!preg_match('#^https?://#i', $targetUrl)) {
+                $targetUrl = 'https://' . $targetUrl;
             }
 
-            $html = $response->body();
-            $cleanedText = $this->cleanHtmlToText($html);
+            $response = Http::timeout(15)
+                ->connectTimeout(5)
+                ->withHeaders([
+                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Accept-Language' => 'en-US,en;q=0.9,id;q=0.8',
+                ])
+                ->get($targetUrl);
+
+            $html = $response->successful() ? $response->body() : '';
+            $cleanedText = $html !== '' ? $this->cleanHtmlToText($html) : '';
+            $title = $html !== '' ? $this->extractTitle($html) : null;
+
+            // Fallback to Jina Reader for JS-rendered SPAs or bot-protected pages
+            if (strlen($cleanedText) < 150) {
+                $readerResponse = Http::timeout(15)
+                    ->connectTimeout(5)
+                    ->withHeaders([
+                        'Accept' => 'text/plain',
+                        'User-Agent' => 'LeadsyProductProfiler/1.0',
+                    ])
+                    ->get('https://r.jina.ai/' . $targetUrl);
+
+                if ($readerResponse->successful() && strlen(trim($readerResponse->body())) > strlen($cleanedText)) {
+                    $cleanedText = mb_substr(trim($readerResponse->body()), 0, 20000);
+                } elseif (!$response->successful()) {
+                    throw new Exception("HTTP request failed with status: " . $response->status());
+                }
+            }
 
             $run->update([
                 'status' => 'success',
-                'raw_html_text' => $html,
+                'raw_html_text' => mb_substr($html, 0, 250000),
                 'cleaned_text' => $cleanedText,
                 'scraped_at' => now(),
                 'scrape_summary_json' => [
                     'length' => strlen($cleanedText),
-                    'title' => $this->extractTitle($html),
+                    'title' => $title,
                 ],
             ]);
 

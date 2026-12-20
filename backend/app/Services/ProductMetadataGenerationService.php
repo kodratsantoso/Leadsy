@@ -133,8 +133,8 @@ class ProductMetadataGenerationService
                 $normalizedUrl = 'https://' . $normalizedUrl;
             }
 
-            $response = Http::timeout(6)
-                ->connectTimeout(3)
+            $response = Http::timeout(8)
+                ->connectTimeout(4)
                 ->withHeaders([
                     'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                     'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -142,16 +142,40 @@ class ProductMetadataGenerationService
                 ])
                 ->get($normalizedUrl);
 
-            if (! $response->successful()) {
-                Log::warning('[ProductMetadataGen] URL fetch failed', ['url' => $url, 'status' => $response->status()]);
+            $extracted = '';
+            if ($response->successful()) {
+                $extracted = $this->extractTextFromHtml($response->body());
+            } else {
+                Log::warning('[ProductMetadataGen] Direct URL fetch failed, trying reader fallback', ['url' => $url, 'status' => $response->status()]);
+            }
 
+            // Fallback to Jina Reader for JS-rendered SPAs or bot-protected pages
+            if (strlen(trim($extracted)) < 150) {
+                try {
+                    $readerResponse = Http::timeout(15)
+                        ->connectTimeout(5)
+                        ->withHeaders([
+                            'Accept' => 'text/plain',
+                            'User-Agent' => 'LeadsyProductProfiler/1.0',
+                        ])
+                        ->get('https://r.jina.ai/' . $normalizedUrl);
+
+                    if ($readerResponse->successful()) {
+                        $readerText = trim($readerResponse->body());
+                        if (strlen($readerText) > strlen(trim($extracted))) {
+                            $extracted = mb_substr($readerText, 0, 12000);
+                        }
+                    }
+                } catch (\Throwable $readerEx) {
+                    Log::warning('[ProductMetadataGen] Reader fallback failed', ['url' => $url, 'error' => $readerEx->getMessage()]);
+                }
+            }
+
+            if (empty(trim($extracted))) {
                 return null;
             }
 
-            $html = $response->body();
-            $extracted = $this->extractTextFromHtml($html);
-
-            if (!empty($extracted) && strlen(trim($extracted)) >= 50) {
+            if (strlen(trim($extracted)) >= 50) {
                 $this->cache->putScrapedUrl($url, $extracted, 14); // 14-day TTL
             }
 

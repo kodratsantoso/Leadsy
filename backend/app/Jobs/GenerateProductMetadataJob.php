@@ -18,7 +18,7 @@ class GenerateProductMetadataJob implements ShouldQueue
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
     public int $tries = 1;
-    public int $timeout = 300;
+    public int $timeout = 210;
 
     public function __construct(
         public readonly string $jobId,
@@ -27,7 +27,9 @@ class GenerateProductMetadataJob implements ShouldQueue
         public readonly ?string $pdfPath,
         public readonly array $availableCategories = [],
         public readonly ?int $userId = null
-    ) {}
+    ) {
+        $this->onQueue('intelligence');
+    }
 
     public function handle(ProductMetadataGenerationService $service): void
     {
@@ -37,15 +39,33 @@ class GenerateProductMetadataJob implements ShouldQueue
             'has_pdf' => (bool) $this->pdfPath,
         ]);
 
+        $tempPdfPath = null;
         try {
             $auditSource = 'name';
-            if ($this->pdfPath) {
-                $fullPath = Storage::disk('local')->path($this->pdfPath);
+            if ($this->pdfPath || Cache::has("product_ai_pdf_{$this->jobId}")) {
+                $fullPath = $this->pdfPath ? Storage::disk('local')->path($this->pdfPath) : null;
+                if (! $fullPath || ! is_file($fullPath)) {
+                    $encodedPdf = Cache::get("product_ai_pdf_{$this->jobId}");
+                    if (is_string($encodedPdf) && $encodedPdf !== '') {
+                        $decoded = base64_decode($encodedPdf, true);
+                        if ($decoded !== false) {
+                            $tempPdfPath = sys_get_temp_dir() . '/product_ai_' . $this->jobId . '.pdf';
+                            file_put_contents($tempPdfPath, $decoded);
+                            $fullPath = $tempPdfPath;
+                        }
+                    }
+                }
+
+                if (! $fullPath || ! is_file($fullPath)) {
+                    throw new \RuntimeException('Uploaded PDF file could not be accessed by the worker pod.');
+                }
+
                 $result = $service->generateFromPdf($fullPath, (string) $this->productName, $this->availableCategories);
                 $auditSource = 'pdf';
-                if (Storage::disk('local')->exists($this->pdfPath)) {
+                if ($this->pdfPath && Storage::disk('local')->exists($this->pdfPath)) {
                     Storage::disk('local')->delete($this->pdfPath);
                 }
+                Cache::forget("product_ai_pdf_{$this->jobId}");
             } elseif ($this->referenceUrl) {
                 $result = $service->generateFromUrl($this->referenceUrl, (string) $this->productName, $this->availableCategories);
                 $auditSource = 'url';
@@ -99,6 +119,10 @@ class GenerateProductMetadataJob implements ShouldQueue
             if ($this->pdfPath && Storage::disk('local')->exists($this->pdfPath)) {
                 Storage::disk('local')->delete($this->pdfPath);
             }
+            if ($tempPdfPath && is_file($tempPdfPath)) {
+                @unlink($tempPdfPath);
+            }
+            Cache::forget("product_ai_pdf_{$this->jobId}");
             Cache::put("product_ai_job_{$this->jobId}", [
                 'success' => false,
                 'status' => 'failed',
