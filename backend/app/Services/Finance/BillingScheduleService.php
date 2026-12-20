@@ -90,23 +90,24 @@ class BillingScheduleService
 
                     if ($billingRule === 'start_of_month') {
                         $offset = $monthOffset !== null ? $monthOffset : ($paymentTerm->frequency === 'quarterly' ? $idx * 3 : ($paymentTerm->frequency === 'semi_annual' ? $idx * 6 : $idx));
-                        $schedDate = $startDate->copy()->addMonths($offset)->startOfMonth()->toDateString();
+                        $schedDate = $startDate->copy()->addMonthsNoOverflow($offset)->startOfMonth()->toDateString();
                     } elseif ($billingRule === 'contract_day') {
                         $offset = $monthOffset !== null ? $monthOffset : ($paymentTerm->frequency === 'quarterly' ? $idx * 3 : ($paymentTerm->frequency === 'semi_annual' ? $idx * 6 : $idx));
-                        $schedDate = $startDate->copy()->addMonths($offset)->toDateString();
+                        $schedDate = $startDate->copy()->addMonthsNoOverflow($offset)->toDateString();
                     } elseif ($paymentTerm->frequency === 'monthly') {
                         $offset = $monthOffset !== null ? $monthOffset : $idx;
-                        $schedDate = $startDate->copy()->addMonths($offset)->toDateString();
+                        $schedDate = $startDate->copy()->addMonthsNoOverflow($offset)->toDateString();
                     } elseif ($paymentTerm->frequency === 'quarterly') {
-                        // Quarterly default: autogenerate at start of quarter month depending on contract start date
                         $offset = $monthOffset !== null ? $monthOffset : ($idx * 3);
-                        $schedDate = $startDate->copy()->addMonths($offset)->startOfMonth()->toDateString();
+                        $schedDate = $startDate->copy()->addMonthsNoOverflow($offset)->startOfMonth()->toDateString();
                     } elseif ($paymentTerm->frequency === 'semi_annual') {
-                        // Semi-annual default: every 6 months
                         $offset = $monthOffset !== null ? $monthOffset : ($idx * 6);
-                        $schedDate = $startDate->copy()->addMonths($offset)->toDateString();
+                        $schedDate = $startDate->copy()->addMonthsNoOverflow($offset)->toDateString();
+                    } elseif ($paymentTerm->frequency === 'annual' || $paymentTerm->frequency === 'yearly') {
+                        $offset = $monthOffset !== null ? $monthOffset : ($idx * 12);
+                        $schedDate = $startDate->copy()->addMonthsNoOverflow($offset)->toDateString();
                     } elseif ($monthOffset !== null) {
-                        $schedDate = $startDate->copy()->addMonths($monthOffset)->toDateString();
+                        $schedDate = $startDate->copy()->addMonthsNoOverflow($monthOffset)->toDateString();
                     } else {
                         $schedDate = $startDate->copy()->addDays($daysAfter)->toDateString();
                     }

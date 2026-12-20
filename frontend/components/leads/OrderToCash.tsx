@@ -475,11 +475,38 @@ export function OrderToCash({ leadId }: { leadId: string | number }) {
     return paymentTermsList[0] || null;
   };
 
-  const calculateSchedulePreview = (totalSubtotal: number, paymentTerm: any, startDateStr?: string) => {
+  const parseIsoDateUtc = (dateStr?: string): Date => {
+    if (dateStr && /^\d{4}-\d{2}-\d{2}/.test(dateStr)) {
+      const [y, m, d] = dateStr.slice(0, 10).split('-').map(Number);
+      return new Date(Date.UTC(y, m - 1, d));
+    }
+    const now = new Date();
+    return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  };
+
+  const formatIsoDateUtc = (d: Date): string => d.toISOString().slice(0, 10);
+
+  const addMonthsNoOverflowUtc = (base: Date, months: number): Date => {
+    const targetMonthIndex = base.getUTCMonth() + months;
+    const targetYear = base.getUTCFullYear() + Math.floor(targetMonthIndex / 12);
+    const normalizedMonth = ((targetMonthIndex % 12) + 12) % 12;
+    const lastDayOfTargetMonth = new Date(Date.UTC(targetYear, normalizedMonth + 1, 0)).getUTCDate();
+    const clampedDay = Math.min(base.getUTCDate(), lastDayOfTargetMonth);
+    return new Date(Date.UTC(targetYear, normalizedMonth, clampedDay));
+  };
+
+  const calculateSchedulePreview = (
+    totalSubtotal: number,
+    paymentTerm: any,
+    startDateStr?: string,
+    billingFrequencyOverride?: string
+  ) => {
+    const start = parseIsoDateUtc(startDateStr);
+    const daysDue = Number(paymentTerm?.days_due ?? 30);
+
     if (!paymentTerm || !paymentTerm.installments_config || paymentTerm.installments_config.length === 0) {
-      const start = startDateStr ? new Date(startDateStr) : new Date();
-      const due = new Date(start);
-      due.setDate(due.getDate() + (paymentTerm?.days_due || 30));
+      const due = new Date(start.getTime());
+      due.setUTCDate(due.getUTCDate() + daysDue);
       return [{
         label: 'Pelunasan Penuh (100%)',
         percentage: 100,
@@ -487,23 +514,51 @@ export function OrderToCash({ leadId }: { leadId: string | number }) {
         tax: Math.round(totalSubtotal * 0.11),
         total: Math.round(totalSubtotal * 1.11),
         trigger: 'calendar_date',
-        scheduled_date: start.toISOString().split('T')[0],
-        due_date: due.toISOString().split('T')[0],
+        scheduled_date: formatIsoDateUtc(start),
+        due_date: formatIsoDateUtc(due),
       }];
     }
-    const start = startDateStr ? new Date(startDateStr) : new Date();
+
+    const effectiveFreq = String(paymentTerm.frequency || billingFrequencyOverride || '').toLowerCase();
+
     return paymentTerm.installments_config.map((cfg: any, idx: number) => {
-      const pct = cfg.percentage || 100;
+      const pct = cfg.percentage ?? 100;
       const amount = Math.round(totalSubtotal * (pct / 100));
       const tax = Math.round(amount * 0.11);
-      const sched = new Date(start);
-      if (paymentTerm.frequency === 'monthly') {
-        sched.setMonth(sched.getMonth() + idx);
+
+      const hasMonthOffset = cfg.month_offset !== undefined && cfg.month_offset !== null && cfg.month_offset !== '';
+      const monthOffset = hasMonthOffset
+        ? Number(cfg.month_offset)
+        : effectiveFreq === 'quarterly'
+        ? idx * 3
+        : effectiveFreq === 'semi_annual'
+        ? idx * 6
+        : effectiveFreq === 'annual' || effectiveFreq === 'yearly'
+        ? idx * 12
+        : effectiveFreq === 'monthly'
+        ? idx
+        : null;
+
+      let sched: Date;
+      if (cfg.billing_rule === 'start_of_month') {
+        const offset = monthOffset ?? idx;
+        sched = addMonthsNoOverflowUtc(start, offset);
+        sched = new Date(Date.UTC(sched.getUTCFullYear(), sched.getUTCMonth(), 1));
+      } else if (cfg.billing_rule === 'contract_day') {
+        const offset = monthOffset ?? idx;
+        sched = addMonthsNoOverflowUtc(start, offset);
+      } else if (effectiveFreq === 'quarterly' && !hasMonthOffset) {
+        sched = addMonthsNoOverflowUtc(start, idx * 3);
+        sched = new Date(Date.UTC(sched.getUTCFullYear(), sched.getUTCMonth(), 1));
+      } else if (monthOffset !== null) {
+        sched = addMonthsNoOverflowUtc(start, monthOffset);
       } else {
-        sched.setDate(sched.getDate() + (cfg.days_after || 0));
+        sched = new Date(start.getTime());
+        sched.setUTCDate(sched.getUTCDate() + Number(cfg.days_after || 0));
       }
-      const due = new Date(sched);
-      due.setDate(due.getDate() + (paymentTerm.days_due || 30));
+
+      const due = new Date(sched.getTime());
+      due.setUTCDate(due.getUTCDate() + daysDue);
 
       return {
         label: cfg.label || `Termin ${idx + 1}`,
@@ -512,8 +567,8 @@ export function OrderToCash({ leadId }: { leadId: string | number }) {
         tax,
         total: amount + tax,
         trigger: cfg.trigger || 'calendar_date',
-        scheduled_date: sched.toISOString().split('T')[0],
-        due_date: due.toISOString().split('T')[0],
+        scheduled_date: formatIsoDateUtc(sched),
+        due_date: formatIsoDateUtc(due),
       };
     });
   };
@@ -2354,7 +2409,7 @@ export function OrderToCash({ leadId }: { leadId: string | number }) {
                           <tbody>
                             {(() => {
                               const selTerm = getSelectedPaymentTerm(qForm.payment_term_id, qForm.payment_terms);
-                              const schedules = calculateSchedulePreview(summary.grandTotal, selTerm, qForm.first_invoice_date);
+                              const schedules = calculateSchedulePreview(summary.grandTotal, selTerm, qForm.first_invoice_date, qForm.billing_frequency);
                               return schedules.map((sch: any, idx: number) => (
                                 <tr key={idx} className="border-b border-border/40 hover:bg-muted/30">
                                   <td className="p-2 font-medium text-foreground">{sch.label}</td>
@@ -3426,7 +3481,7 @@ export function OrderToCash({ leadId }: { leadId: string | number }) {
                             <tbody>
                               {(() => {
                                 const selTerm = getSelectedPaymentTerm(soForm.payment_term_id, soForm.payment_terms);
-                                const schedules = calculateSchedulePreview(soSummary.grandTotal, selTerm, soForm.first_invoice_date);
+                                const schedules = calculateSchedulePreview(soSummary.grandTotal, selTerm, soForm.first_invoice_date, soForm.billing_frequency);
                                 return schedules.map((sch: any, idx: number) => (
                                   <tr key={idx} className="border-b border-border/40 hover:bg-muted/30">
                                     <td className="p-2 font-medium text-foreground">{sch.label}</td>
