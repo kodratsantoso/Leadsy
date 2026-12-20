@@ -914,11 +914,13 @@ class LarkBaseService extends LarkService
                         ->first();
 
                     if ($existingMapping && $existingMapping->lark_record_id !== $recordId) {
+                        // Data-quality warning (two Lark rows share one Leadsy ID), not a sync failure:
+                        // the first linked record stays authoritative, the duplicate row is skipped.
                         return [
-                            'action' => 'failed',
+                            'action' => 'skipped',
                             'lead' => $lead,
                             'lead_id' => $lead->id,
-                            'reason' => "Duplicate mapping: Duplicate Lead detected. This Leadsy Lead (ID: {$lead->id}) is already linked to another Lark Record ({$existingMapping->lark_record_id}). Resolve the duplicate in Lark Base.",
+                            'reason' => "Duplikat di Lark Base: Lead Leadsy ID {$lead->id} sudah terhubung ke record {$existingMapping->lark_record_id}; record {$recordId} dilewati. Hapus/merge baris duplikat di Lark Base.",
                         ];
                     }
 
@@ -930,13 +932,17 @@ class LarkBaseService extends LarkService
 
                     [$sourceType, $channelType] = self::resolveMappingSourceAndChannel($baseTable);
 
+                    // Identity must match the DB unique index (lead_id, source_type, COALESCE(source_ref,'')).
+                    // Lark tokens are attributes, not identity, otherwise a lead pulled from a second
+                    // table/mapping violates lead_sources_identity_unique.
                     \App\Models\LeadSource::updateOrCreate([
                         'lead_id' => $lead->id,
                         'source_type' => $sourceType->slug,
-                        'lark_app_token' => $baseTable->app_token,
-                        'lark_table_id' => $baseTable->table_id,
+                        'source_ref' => null,
                     ], [
                         'tenant_id' => $baseTable->tenant_id,
+                        'lark_app_token' => $baseTable->app_token,
+                        'lark_table_id' => $baseTable->table_id,
                         'channel_type_id' => $channelType?->id,
                         'confidence' => 'high',
                         'last_verified_at' => now(),
@@ -954,13 +960,17 @@ class LarkBaseService extends LarkService
 
                     [$sourceType, $channelType] = self::resolveMappingSourceAndChannel($baseTable);
 
+                    // Identity must match the DB unique index (lead_id, source_type, COALESCE(source_ref,'')).
+                    // Lark tokens are attributes, not identity, otherwise a lead pulled from a second
+                    // table/mapping violates lead_sources_identity_unique.
                     \App\Models\LeadSource::updateOrCreate([
                         'lead_id' => $lead->id,
                         'source_type' => $sourceType->slug,
-                        'lark_app_token' => $baseTable->app_token,
-                        'lark_table_id' => $baseTable->table_id,
+                        'source_ref' => null,
                     ], [
                         'tenant_id' => $baseTable->tenant_id,
+                        'lark_app_token' => $baseTable->app_token,
+                        'lark_table_id' => $baseTable->table_id,
                         'channel_type_id' => $channelType?->id,
                         'confidence' => 'high',
                         'last_verified_at' => now(),

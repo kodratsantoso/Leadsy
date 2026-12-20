@@ -565,7 +565,7 @@ class LarkController extends Controller
                     'amOwner.larkSsoUser:id,user_id,lark_user_id',
                     'contacts:id,lead_id,name,phone',
                     'aiEvaluations' => fn ($q) => $q->select('id', 'lead_id', 'eligibility_reason', 'presales_analysis', 'presales_recommendation')->latest('id'),
-                    'confidentialityAssessment:id,assessable_type,assessable_id,score',
+                    'confidentialityAssessment:id,entity_type,entity_id,score',
                 ])
                 ->limit($limit)
                 ->get();

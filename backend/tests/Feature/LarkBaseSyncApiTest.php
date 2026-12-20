@@ -564,6 +564,70 @@ class LarkBaseSyncApiTest extends TestCase
         $this->assertArrayNotHasKey('Website', $createdFields);
     }
 
+    public function test_push_eager_load_columns_exist_in_schema_and_pull_into_second_table_reuses_lead_source(): void
+    {
+        // SQLite silently treats unknown double-quoted columns as strings, so assert real column names
+        // explicitly (a wrong morph column name caused a production PostgreSQL 500 on Push).
+        $this->assertTrue(\Illuminate\Support\Facades\Schema::hasColumns('confidentiality_assessments', ['entity_type', 'entity_id', 'score']));
+        $this->assertTrue(\Illuminate\Support\Facades\Schema::hasColumns('lead_ai_evaluations', ['lead_id', 'eligibility_reason', 'presales_analysis', 'presales_recommendation']));
+        $this->assertTrue(\Illuminate\Support\Facades\Schema::hasColumns('lark_sso_users', ['user_id', 'lark_user_id']));
+
+        $this->withoutMiddleware(CheckPermission::class);
+        Queue::fake();
+
+        $tenant = Tenant::create(['name' => 'Multi Table Tenant', 'slug' => 'multi-table-tenant', 'status' => 'active']);
+        $user = User::create([
+            'tenant_id' => $tenant->id,
+            'name' => 'Admin Multi',
+            'email' => 'multi-table@example.com',
+            'password' => bcrypt('password'),
+            'is_active' => true,
+        ]);
+        $integration = LarkIntegration::create([
+            'tenant_id' => $tenant->id,
+            'app_id' => 'cli_multi',
+            'app_secret_encrypted' => encrypt('secret'),
+            'enabled_modules' => ['base' => true],
+            'is_active' => true,
+        ]);
+
+        $tableA = LarkBaseTable::create([
+            'tenant_id' => $tenant->id, 'lark_integration_id' => $integration->id,
+            'app_token' => 'app-multi', 'table_id' => 'tbl-a', 'table_name' => 'Table A',
+            'leadsy_entity_type' => 'lead', 'sync_direction' => 'lark_to_leadsy', 'is_active' => true,
+        ]);
+        $tableB = LarkBaseTable::create([
+            'tenant_id' => $tenant->id, 'lark_integration_id' => $integration->id,
+            'app_token' => 'app-multi', 'table_id' => 'tbl-b', 'table_name' => 'Table B',
+            'leadsy_entity_type' => 'lead', 'sync_direction' => 'lark_to_leadsy', 'is_active' => true,
+        ]);
+
+        Http::fake(['*' => Http::response(['code' => 0, 'tenant_access_token' => 't', 'data' => []])]);
+        $service = new LarkBaseService($integration);
+
+        $first = $service->syncRecordToLeadWithResult($tableA, 'rec-a-1', [
+            'record_id' => 'rec-a-1',
+            'fields' => ['Company Name' => 'PT Shared Lead'],
+        ], pushBackLeadsyId: false);
+        $this->assertSame('added', $first['action']);
+
+        // Same company pulled from a second table must NOT violate lead_sources_identity_unique
+        $second = $service->syncRecordToLeadWithResult($tableB, 'rec-b-1', [
+            'record_id' => 'rec-b-1',
+            'fields' => ['Company Name' => 'PT Shared Lead'],
+        ], pushBackLeadsyId: false);
+        $this->assertContains($second['action'], ['updated', 'skipped']);
+        $this->assertNotSame('failed', $second['action']);
+
+        // Two Lark rows for the same Leadsy lead in ONE table: duplicate is skipped (warning), not failed
+        $dup = $service->syncRecordToLeadWithResult($tableA, 'rec-a-dup', [
+            'record_id' => 'rec-a-dup',
+            'fields' => ['Company Name' => 'PT Shared Lead', 'Leadsy ID' => (string) $first['lead_id']],
+        ], pushBackLeadsyId: false);
+        $this->assertSame('skipped', $dup['action']);
+        $this->assertStringContainsString('Duplikat', (string) $dup['reason']);
+    }
+
     public function test_pull_unwraps_formula_lookup_values_and_falls_back_to_get_records_on_search_error(): void
     {
         $this->withoutMiddleware(CheckPermission::class);
