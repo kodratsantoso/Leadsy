@@ -178,7 +178,13 @@ jobs:
           echo "Applying frontend runtime and ingress (leadsy.tech)..."
           render k8s/leadsy-prod-frontend.yaml | kubectl apply -n "${NAMESPACE}" -f -
           kubectl set image deployment/leadsy web="${REGISTRY}/leadsy-frontend:${TAG}" -n "${NAMESPACE}"
-          kubectl rollout status deployment/leadsy -n "${NAMESPACE}" --timeout=180s
+          kubectl rollout status deployment/leadsy -n "${NAMESPACE}" --timeout=300s || {
+            echo "::error::leadsy frontend rollout timed out or failed. Dumping diagnostics:"
+            kubectl get pods -l app=leadsy -n "${NAMESPACE}" -o wide || true
+            kubectl describe pods -l app=leadsy -n "${NAMESPACE}" || true
+            kubectl logs -l app=leadsy -n "${NAMESPACE}" --tail=50 || true
+            exit 1
+          }
 
           rollback_backend_service() {
             echo "Rolling public backend Service back to the existing endpoint..."
