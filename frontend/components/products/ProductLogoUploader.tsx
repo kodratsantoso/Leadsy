@@ -97,11 +97,15 @@ export function ProductLogoUploader({
 
   const resolvedSavedSrc = previewUrl
     ? previewUrl
-    : currentLogoUrl
-    ? currentLogoUrl
     : currentLogoPath && productId
     ? `/api/products/${productId}/logo?v=${encodeURIComponent(currentLogoPath)}`
+    : currentLogoUrl
+    ? currentLogoUrl
     : null;
+
+  useEffect(() => {
+    setImgLoadFailed(false);
+  }, [resolvedSavedSrc]);
 
   const hasImage = Boolean(resolvedSavedSrc && !imgLoadFailed);
 

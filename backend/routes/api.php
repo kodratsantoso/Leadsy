@@ -102,8 +102,9 @@ Route::prefix('auth')->group(function () {
     Route::post('lark/register-app/poll', [LarkController::class, 'pollAppRegistration']);
 });
 
-// ── Public Integrations (e.g. Browser Maps Key, APP_NAME, APP_ENV) ──
+// ── Public Integrations & Brand Assets (e.g. Browser Maps Key, Product Logos) ──
 Route::get('settings/public', [IntegrationConfigController::class, 'publicSettings']);
+Route::get('products/{product}/logo', [\App\Http\Controllers\Api\ProductController::class, 'getLogo']);
 
 // ── Webhooks (Must be outside Sanctum) ──
 Route::prefix('webhooks')->group(function () {
@@ -474,7 +475,6 @@ Route::middleware(['session.timeout', 'auth:sanctum'])->group(function () {
     });
 
     // Product document branding
-    Route::get('products/{product}/logo', [\App\Http\Controllers\Api\ProductController::class, 'getLogo']);
     Route::post('products/{product}/logo', [\App\Http\Controllers\Api\ProductController::class, 'uploadLogo'])->middleware('permission:products.edit');
     Route::delete('products/{product}/logo', [\App\Http\Controllers\Api\ProductController::class, 'deleteLogo'])->middleware('permission:products.edit');
     Route::put('products/{product}/document-settings', [\App\Http\Controllers\Api\ProductController::class, 'updateDocumentSettings'])->middleware('permission:products.edit');

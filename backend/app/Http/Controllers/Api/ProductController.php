@@ -101,7 +101,7 @@ class ProductController extends Controller
 
     public function update(Request $request, Product $product): JsonResponse
     {
-        $original = clone $product;
+        $original = $product->toArray();
 
         $data = $request->validate([
             'name' => 'required|string|max:255',
@@ -447,7 +447,7 @@ class ProductController extends Controller
 
         return response()->json([
             'success' => true,
-            'logo_url' => "/api/products/{$product->id}/logo",
+            'logo_url' => "/api/products/{$product->id}/logo?v=" . urlencode($path),
             'data' => $product,
             'message' => 'Product logo uploaded successfully.'
         ]);
@@ -476,14 +476,16 @@ class ProductController extends Controller
      * GET /api/products/{product}/logo
      * Direct streaming of product logo to avoid symlink/CORS/APP_URL issues in any environment.
      */
-    public function getLogo(Product $product)
+    public function getLogo(int $product)
     {
-        if (!$product->logo_path || !Storage::disk('public')->exists($product->logo_path)) {
+        $productRecord = Product::withoutGlobalScopes()->find($product);
+
+        if (!$productRecord || !$productRecord->logo_path || !Storage::disk('public')->exists($productRecord->logo_path)) {
             return response()->noContent(404);
         }
 
-        $content = Storage::disk('public')->get($product->logo_path);
-        $mime = Storage::disk('public')->mimeType($product->logo_path) ?: 'image/png';
+        $content = Storage::disk('public')->get($productRecord->logo_path);
+        $mime = Storage::disk('public')->mimeType($productRecord->logo_path) ?: 'image/png';
 
         return response($content, 200, [
             'Content-Type' => $mime,
