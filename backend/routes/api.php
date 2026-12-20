@@ -735,6 +735,10 @@ Route::middleware(['session.timeout', 'auth:sanctum'])->group(function () {
     Route::put('territories/{territory}', [TerritoryController::class, 'update'])->middleware('permission:maps.view');
     Route::delete('territories/{territory}', [TerritoryController::class, 'destroy'])->middleware('permission:maps.view');
 
+    // AI Smart Import Assistant (Products, Leads, Quotations, Sales Orders)
+    Route::post('ai-import/analyze', [\App\Http\Controllers\Api\AiSmartImportController::class, 'analyze']);
+    Route::post('ai-import/commit', [\App\Http\Controllers\Api\AiSmartImportController::class, 'commit']);
+
     // Products — ai-generate must stay before the read/write split to avoid {product} collision.
     Route::post('products/ai-generate', [ProductController::class, 'aiGenerate'])->middleware('permission:products.edit');
     Route::post('products/ai-generate/dispatch', [ProductController::class, 'aiGenerateDispatch'])->middleware('permission:products.edit');

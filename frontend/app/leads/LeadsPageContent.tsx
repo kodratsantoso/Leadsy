@@ -31,6 +31,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { GlobalDuplicateConsoleModal } from "@/components/leads/modals/GlobalDuplicateConsoleModal";
 import { ExportLeadsModal } from "@/components/leads/modals/ExportLeadsModal";
+import { AiSmartImportModal } from "@/components/import/AiSmartImportModal";
 
 import { useAuthStore } from "@/store/useAuthStore";
 
@@ -789,6 +790,7 @@ export function LeadsPageContent({ initialIndustryId }: { initialIndustryId?: st
   const [importOpen, setImportOpen] = useState(false);
   const [isDedupConsoleOpen, setIsDedupConsoleOpen] = useState(false);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [isAiImportModalOpen, setIsAiImportModalOpen] = useState(false);
   const [importLeads, setImportLeads] = useState<ImportLead[]>([]);
   const [importRows, setImportRows] = useState<Record<string, unknown>[]>([]);
   const [importHeaders, setImportHeaders] = useState<string[]>([]);
@@ -1576,6 +1578,15 @@ export function LeadsPageContent({ initialIndustryId }: { initialIndustryId?: st
                 Import
               </Button>
             )}
+            <Button
+              variant="outline"
+              onClick={() => setIsAiImportModalOpen(true)}
+              className="border-primary/30 text-primary hover:bg-primary/10"
+              title="Import Leads dari Excel/CSV dengan pemetaan kolom AI otomatis"
+            >
+              <Sparkles className="h-4 w-4" />
+              AI Import
+            </Button>
             {user?.role?.name === "super_admin" && selectedLeads.length > 0 && (
               <Button
                 variant="destructive"
@@ -3438,6 +3449,13 @@ export function LeadsPageContent({ initialIndustryId }: { initialIndustryId?: st
           setFeedback(msg);
           toast.error(msg);
         }}
+      />
+
+      <AiSmartImportModal
+        open={isAiImportModalOpen}
+        onOpenChange={setIsAiImportModalOpen}
+        defaultEntity="leads"
+        onImported={() => queryClient.invalidateQueries({ queryKey: ["leads"] })}
       />
 
     </div>

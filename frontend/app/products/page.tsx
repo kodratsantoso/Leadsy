@@ -18,6 +18,7 @@ import {
   LayoutGrid,
   ExternalLink,
   DollarSign,
+  Sparkles,
 } from "lucide-react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
@@ -39,6 +40,7 @@ import {
   TableCell,
 } from "@/components/ui/table";
 import { ProductLogoUploader } from "@/components/products/ProductLogoUploader";
+import { AiSmartImportModal } from "@/components/import/AiSmartImportModal";
 import { apiFetch } from "@/lib/apiFetch";
 
 type ProductRecord = {
@@ -97,6 +99,7 @@ export default function ProductsPage() {
   const [selectedStatus, setSelectedStatus] = useState("all");
 
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showAiImportModal, setShowAiImportModal] = useState(false);
   const [formName, setFormName] = useState("");
   const [formCategory, setFormCategory] = useState("");
   const [formWebsiteUrl, setFormWebsiteUrl] = useState("");
@@ -223,19 +226,29 @@ export default function ProductsPage() {
             Manage your solution catalog, brand logos, pricing tiers, and commercial document settings.
           </p>
         </div>
-        <Button
-          onClick={() => {
-            setFormName("");
-            setFormCategory("");
-            setFormWebsiteUrl("");
-            setFormDescription("");
-            setPendingLogoFile(null);
-            setShowCreateModal(true);
-          }}
-        >
-          <Plus className="h-4 w-4 mr-2" />
-          Add Product
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            onClick={() => setShowAiImportModal(true)}
+            className="gap-1.5"
+          >
+            <Sparkles className="h-4 w-4 text-primary" />
+            AI Import Excel/CSV
+          </Button>
+          <Button
+            onClick={() => {
+              setFormName("");
+              setFormCategory("");
+              setFormWebsiteUrl("");
+              setFormDescription("");
+              setPendingLogoFile(null);
+              setShowCreateModal(true);
+            }}
+          >
+            <Plus className="h-4 w-4 mr-2" />
+            Add Product
+          </Button>
+        </div>
       </div>
 
       {/* KPI Counters */}
@@ -834,6 +847,13 @@ export default function ProductsPage() {
           </div>
         </div>
       </Modal>
+
+      <AiSmartImportModal
+        open={showAiImportModal}
+        onOpenChange={setShowAiImportModal}
+        defaultEntity="products"
+        onImported={() => qc.invalidateQueries({ queryKey: ["products"] })}
+      />
     </div>
   );
 }

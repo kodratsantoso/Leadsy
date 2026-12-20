@@ -14,6 +14,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { FilterBar, FilterBarSearch } from "@/components/ui/filter-bar";
 import { Modal } from "@/components/ui/modal";
 import { Spinner } from "@/components/ui/loading";
+import { AiSmartImportModal } from "@/components/import/AiSmartImportModal";
 import {
   TableShell,
   Table,
@@ -131,6 +132,7 @@ export function FinanceInvoicesView() {
 
   // Email Dispatch State
   const [emailModalOpen, setEmailModalOpen] = useState(false);
+  const [aiImportOpen, setAiImportOpen] = useState(false);
   const [selectedInvoiceForEmail, setSelectedInvoiceForEmail] = useState<InvoiceItem | null>(null);
   const [emailRecipient, setEmailRecipient] = useState<string>("");
   const [emailSubject, setEmailSubject] = useState<string>("");
@@ -470,6 +472,17 @@ export function FinanceInvoicesView() {
             onChange={(e) => setSearch(e.target.value)}
             className="sm:w-64"
           />
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setAiImportOpen(true)}
+            className="text-xs whitespace-nowrap border-primary/30 text-primary hover:bg-primary/10 gap-1.5"
+            title="Import Sales Order atau Opportunity/Quotation dari Excel/CSV menggunakan AI"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            AI Import SO / Opp
+          </Button>
 
           <Button
             variant="outline"
@@ -894,6 +907,14 @@ export function FinanceInvoicesView() {
           </form>
         </Modal>
       )}
+
+      <AiSmartImportModal
+        open={aiImportOpen}
+        onOpenChange={setAiImportOpen}
+        defaultEntity="sales_orders"
+        allowedEntities={["sales_orders", "quotations"]}
+        onImported={loadData}
+      />
     </div>
   );
 }
