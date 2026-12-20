@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import Link from "next/link";
 import {
   Plus,
@@ -72,8 +72,13 @@ function ProductCardLogo({
 }) {
   const [failed, setFailed] = useState(false);
   const src =
+    (logoPath ? `/api/products/${productId}/logo?v=${encodeURIComponent(logoPath)}` : null) ||
     logoUrl ||
-    (logoPath ? `/api/products/${productId}/logo?v=${encodeURIComponent(logoPath)}` : null);
+    null;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   if (!src || failed) {
     return <Package className="h-5 w-5 text-primary" />;
