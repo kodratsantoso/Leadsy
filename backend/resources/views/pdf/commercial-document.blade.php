@@ -34,23 +34,25 @@
             padding: 0;
         }
         .logos-container {
-            width: 55%;
+            width: 60%;
         }
         .logo-img {
-            max-height: 40px;
-            max-width: 130px;
+            max-height: 54px;
+            max-width: 175px;
+            width: auto;
+            height: auto;
             vertical-align: middle;
         }
         .logo-divider {
             display: inline-block;
             width: 1px;
-            height: 28px;
+            height: 38px;
             background-color: #cbd5e1;
-            margin: 0 10px;
+            margin: 0 12px;
             vertical-align: middle;
         }
         .doc-title-container {
-            width: 45%;
+            width: 40%;
             text-align: right;
         }
         .doc-title {
