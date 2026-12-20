@@ -15,27 +15,27 @@ import localFont from "next/font/local";
 
 export const displayFont = localFont({
   src: "../app/fonts/PlusJakartaSans-Variable.woff2",
-  weight: "400 700",
+  weight: "200 800",
   style: "normal",
-  variable: "--font-display",
+  variable: "--font-plus-jakarta",
   display: "swap",
   fallback: ["system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "sans-serif"],
 });
 
 export const interfaceFont = localFont({
   src: "../app/fonts/Geist-Variable.woff2",
-  weight: "400 700",
+  weight: "100 900",
   style: "normal",
-  variable: "--font-interface",
+  variable: "--font-geist-sans",
   display: "swap",
   fallback: ["system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "sans-serif"],
 });
 
 export const technicalFont = localFont({
   src: "../app/fonts/GeistMono-Variable.woff2",
-  weight: "400 700",
+  weight: "100 900",
   style: "normal",
-  variable: "--font-technical",
+  variable: "--font-geist-mono",
   display: "swap",
   fallback: ["ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas", "monospace"],
 });
