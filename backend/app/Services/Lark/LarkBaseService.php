@@ -794,8 +794,11 @@ class LarkBaseService extends LarkService
                 $csmOwnerRef = $attributes['csm_owner'] ?? null;
 
                 if (! $lead) {
+                    $normalizedIncomingCompany = self::normalizeCompanyNameForDedupe($attributes['company_name'] ?? null);
+                    $normalizedIncomingBrand = self::normalizeCompanyNameForDedupe($attributes['brand'] ?? null);
+
                     $lead = Lead::where('tenant_id', $baseTable->tenant_id)
-                        ->where(function ($query) use ($attributes, $contactName, $contactPhone) {
+                        ->where(function ($query) use ($attributes, $contactPhone) {
                             $hasCondition = false;
 
                             if (! empty($attributes['brand'])) {
@@ -815,15 +818,9 @@ class LarkBaseService extends LarkService
                                 $hasCondition = true;
                             }
 
-                            if (! empty($contactName) || ! empty($contactPhone)) {
-                                $query->orWhereHas('contacts', function ($contactQuery) use ($contactName, $contactPhone) {
-                                    if (! empty($contactName)) {
-                                        $cNameLower = mb_strtolower(trim((string) $contactName));
-                                        $contactQuery->whereRaw('LOWER(TRIM(name)) = ?', [$cNameLower]);
-                                    }
-                                    if (! empty($contactPhone)) {
-                                        $contactQuery->where('phone', trim((string) $contactPhone));
-                                    }
+                            if (! empty($contactPhone)) {
+                                $query->orWhereHas('contacts', function ($contactQuery) use ($contactPhone) {
+                                    $contactQuery->where('phone', trim((string) $contactPhone));
                                 });
                                 $hasCondition = true;
                             }
@@ -833,6 +830,31 @@ class LarkBaseService extends LarkService
                             }
                         })
                         ->first();
+
+                    // Secondary fuzzy dedupe: match company_name/brand ignoring legal entity prefixes/suffixes (PT, CV, UD, Tbk, etc.)
+                    if (! $lead && $normalizedIncomingCompany !== '') {
+                        $tokens = array_values(array_filter(explode(' ', $normalizedIncomingCompany), fn ($t) => mb_strlen($t) >= 3));
+                        $anchorToken = $tokens[0] ?? $normalizedIncomingCompany;
+                        if (mb_strlen($anchorToken) >= 3) {
+                            $candidates = Lead::where('tenant_id', $baseTable->tenant_id)
+                                ->where(function ($q) use ($anchorToken) {
+                                    $q->whereRaw('LOWER(company_name) LIKE ?', ['%' . $anchorToken . '%'])
+                                        ->orWhereRaw('LOWER(brand) LIKE ?', ['%' . $anchorToken . '%']);
+                                })
+                                ->limit(25)
+                                ->get();
+
+                            foreach ($candidates as $candidate) {
+                                $candCompany = self::normalizeCompanyNameForDedupe($candidate->company_name);
+                                $candBrand = self::normalizeCompanyNameForDedupe($candidate->brand);
+                                if ($candCompany === $normalizedIncomingCompany
+                                    || ($normalizedIncomingBrand !== '' && ($candBrand === $normalizedIncomingBrand || $candCompany === $normalizedIncomingBrand))) {
+                                    $lead = $candidate;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 $action = $lead ? 'updated' : 'added';
@@ -1461,6 +1483,26 @@ class LarkBaseService extends LarkService
                 'competitor',
             ])
             ->all();
+    }
+
+    public static function normalizeCompanyNameForDedupe(?string $name): string
+    {
+        if ($name === null) {
+            return '';
+        }
+
+        $clean = mb_strtolower(trim($name));
+        if ($clean === '') {
+            return '';
+        }
+
+        // Replace punctuation with spaces
+        $clean = preg_replace('/[.,\/\-_()]+/u', ' ', $clean) ?? $clean;
+        // Strip common Indonesian/international legal entity prefixes & suffixes
+        $clean = preg_replace('/\b(pt|cv|ud|fa|pd|tbk|ltd|inc|llc|corp|co|gmbh|yayasan|koperasi)\b/u', ' ', $clean) ?? $clean;
+        $clean = preg_replace('/\s+/u', ' ', trim($clean)) ?? trim($clean);
+
+        return $clean;
     }
 
     /**

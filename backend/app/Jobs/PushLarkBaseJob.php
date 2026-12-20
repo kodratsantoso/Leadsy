@@ -33,7 +33,7 @@ class PushLarkBaseJob implements ShouldQueue
 
     protected int $processedSoFar;
 
-    public function __construct(int $baseTableId, int $limit = 3000, int $processedSoFar = 0)
+    public function __construct(int $baseTableId, int $limit = 10000, int $processedSoFar = 0)
     {
         $this->baseTableId = $baseTableId;
         $this->limit = $limit;
@@ -67,11 +67,14 @@ class PushLarkBaseJob implements ShouldQueue
 
             $processed = $this->processedSoFar;
             $batchSize = min(100, $remainingBudget);
+            $excludedLeadIds = [];
 
             while ($processed < $this->limit) {
-                $leads = self::pendingLeadsQuery($baseTable)
-                    ->limit(min($batchSize, $this->limit - $processed))
-                    ->get();
+                $query = self::pendingLeadsQuery($baseTable);
+                if (! empty($excludedLeadIds)) {
+                    $query->whereNotIn('leads.id', $excludedLeadIds);
+                }
+                $leads = $query->limit(min($batchSize, $this->limit - $processed))->get();
 
                 if ($leads->isEmpty()) {
                     break;
@@ -158,7 +161,18 @@ class PushLarkBaseJob implements ShouldQueue
                         }
                     } catch (\Throwable $e) {
                         foreach ($chunkLeads as $lead) {
-                            $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
+                            $res = $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
+                            if (($res['action'] ?? null) === 'failed' || ($res['action'] ?? null) === 'skipped') {
+                                $excludedLeadIds[] = $lead->id;
+                                Log::warning('PushLarkBaseJob lead sync failed/skipped on create fallback', [
+                                    'tenant_id' => $baseTable->tenant_id,
+                                    'table_id' => $baseTable->id,
+                                    'lead_id' => $lead->id,
+                                    'company_name' => $lead->company_name,
+                                    'action' => $res['action'] ?? 'unknown',
+                                    'reason' => $res['reason'] ?? $e->getMessage(),
+                                ]);
+                            }
                         }
                     }
                 }
@@ -192,7 +206,19 @@ class PushLarkBaseJob implements ShouldQueue
                             $recId = $item['record_id'] ?? null;
                             $lead = $recId && isset($leadsByLarkRecordId[$recId]) ? $leadsByLarkRecordId[$recId]['lead'] : null;
                             if ($lead) {
-                                $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
+                                $res = $service->upsertLeadWithResult($lead, $baseTable, $fieldDefinitions);
+                                if (($res['action'] ?? null) === 'failed' || ($res['action'] ?? null) === 'skipped') {
+                                    $excludedLeadIds[] = $lead->id;
+                                    Log::warning('PushLarkBaseJob lead sync failed/skipped on update fallback', [
+                                        'tenant_id' => $baseTable->tenant_id,
+                                        'table_id' => $baseTable->id,
+                                        'lead_id' => $lead->id,
+                                        'company_name' => $lead->company_name,
+                                        'record_id' => $recId,
+                                        'action' => $res['action'] ?? 'unknown',
+                                        'reason' => $res['reason'] ?? $e->getMessage(),
+                                    ]);
+                                }
                             }
                         }
                     }

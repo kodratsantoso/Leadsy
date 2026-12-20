@@ -33,7 +33,7 @@ class PullLarkBaseJob implements ShouldQueue
 
     protected int $processedSoFar;
 
-    public function __construct(int $baseTableId, int $limit = 3000, ?string $startPageToken = null, int $processedSoFar = 0)
+    public function __construct(int $baseTableId, int $limit = 10000, ?string $startPageToken = null, int $processedSoFar = 0)
     {
         $this->baseTableId = $baseTableId;
         $this->limit = $limit;
@@ -89,6 +89,16 @@ class PullLarkBaseJob implements ShouldQueue
                     try {
                         // Defer leadsy_id feedback writes so we can batch-update them instead of N individual PUTs
                         $res = $service->syncRecordToLeadWithResult($baseTable, $recordId, $record, pushBackLeadsyId: false);
+                        if (($res['action'] ?? null) === 'skipped' || ($res['action'] ?? null) === 'failed') {
+                            Log::warning('PullLarkBaseJob skipped or failed record', [
+                                'tenant_id' => $baseTable->tenant_id,
+                                'table_id' => $baseTable->id,
+                                'record_id' => $recordId,
+                                'action' => $res['action'] ?? 'unknown',
+                                'lead_id' => $res['lead_id'] ?? null,
+                                'reason' => $res['reason'] ?? null,
+                            ]);
+                        }
                         if (! empty($res['needs_leadsy_id_writeback']) && ! empty($res['leadsy_id_field']) && ! empty($res['lead_id'])) {
                             $writebackQueue[] = [
                                 'record_id' => $recordId,

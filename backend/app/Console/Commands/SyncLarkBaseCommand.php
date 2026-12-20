@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Jobs\PullLarkBaseJob;
+use App\Jobs\PushLarkBaseJob;
 use App\Models\LarkBaseTable;
 use App\Support\TenantContext;
 use Illuminate\Console\Command;
@@ -22,7 +23,7 @@ class SyncLarkBaseCommand extends Command
      *
      * @var string
      */
-    protected $description = 'Trigger pull synchronization from all active Lark Base tables';
+    protected $description = 'Trigger bidirectional pull and push synchronization for all active Lark Base tables';
 
     /**
      * Execute the console command.
@@ -32,17 +33,23 @@ class SyncLarkBaseCommand extends Command
         $tables = TenantContext::withoutTenantScope(
             fn () => LarkBaseTable::where('is_active', true)->get()
         );
-        $count = 0;
+        $pullCount = 0;
+        $pushCount = 0;
 
         foreach ($tables as $table) {
             if ($table->allowsPull()) {
                 Log::info("[Scheduler] Dispatching PullLarkBaseJob for table mapping ID: {$table->id}");
                 PullLarkBaseJob::dispatch($table->id);
-                $count++;
+                $pullCount++;
+            }
+            if ($table->allowsPush()) {
+                Log::info("[Scheduler] Dispatching PushLarkBaseJob for table mapping ID: {$table->id}");
+                PushLarkBaseJob::dispatch($table->id);
+                $pushCount++;
             }
         }
 
-        $this->info("Successfully dispatched Lark Pull jobs for {$count} active table mapping(s).");
+        $this->info("Successfully dispatched Lark Pull ({$pullCount}) and Push ({$pushCount}) jobs for active table mappings.");
         return Command::SUCCESS;
     }
 }

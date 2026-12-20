@@ -495,7 +495,7 @@ class LarkController extends Controller
 
         $request->validate([
             'direction' => 'required|in:push,pull',
-            'limit' => 'nullable|integer|min:1|max:3000',
+            'limit' => 'nullable|integer|min:1|max:10000',
         ]);
 
         $service = new LarkBaseService($this->tenantIntegration());
@@ -526,7 +526,7 @@ class LarkController extends Controller
                 return response()->json(['success' => false, 'message' => 'Failed to fetch base fields: ' . $this->enhanceErrorMessage($e->getMessage())], 500);
             }
 
-            $limit = min($request->integer('limit', 500), 3000);
+            $limit = min($request->integer('limit', 5000), 10000);
             $syncMaxRecords = min($limit, 100);
 
             // Strict multi-tenant isolation: ONLY push leads belonging to this mapping's tenant.
@@ -858,7 +858,7 @@ class LarkController extends Controller
                 ], 502);
             }
 
-            $limit = min($request->integer('limit', 3000), 3000);
+            $limit = min($request->integer('limit', 5000), 10000);
             $startedAt = microtime(true);
             $syncWindowSeconds = 35.0; // Pull initial pages immediately so UI gets real counts & real errors
             $syncMaxRecords = min($limit, 200);
