@@ -519,7 +519,14 @@ export function OrderToCash({ leadId }: { leadId: string | number }) {
       }];
     }
 
-    const effectiveFreq = String(paymentTerm.frequency || billingFrequencyOverride || '').toLowerCase();
+    const termFreq = String(paymentTerm.frequency || '').toLowerCase();
+    const formFreq = String(billingFrequencyOverride || '').toLowerCase();
+    const recurringFreqs = ['monthly', 'quarterly', 'semi_annual', 'annual', 'yearly'];
+    const effectiveFreq = recurringFreqs.includes(termFreq)
+      ? termFreq
+      : recurringFreqs.includes(formFreq)
+      ? formFreq
+      : termFreq || formFreq;
 
     return paymentTerm.installments_config.map((cfg: any, idx: number) => {
       const pct = cfg.percentage ?? 100;
@@ -544,13 +551,8 @@ export function OrderToCash({ leadId }: { leadId: string | number }) {
         const offset = monthOffset ?? idx;
         sched = addMonthsNoOverflowUtc(start, offset);
         sched = new Date(Date.UTC(sched.getUTCFullYear(), sched.getUTCMonth(), 1));
-      } else if (cfg.billing_rule === 'contract_day') {
-        const offset = monthOffset ?? idx;
-        sched = addMonthsNoOverflowUtc(start, offset);
-      } else if (effectiveFreq === 'quarterly' && !hasMonthOffset) {
-        sched = addMonthsNoOverflowUtc(start, idx * 3);
-        sched = new Date(Date.UTC(sched.getUTCFullYear(), sched.getUTCMonth(), 1));
       } else if (monthOffset !== null) {
+        // Respect first_invoice_date day-of-month (e.g. 20 Dec 2026 -> 20 Mar 2027 -> 20 Jun 2027 -> 20 Sep 2027)
         sched = addMonthsNoOverflowUtc(start, monthOffset);
       } else {
         sched = new Date(start.getTime());
