@@ -705,4 +705,89 @@ class LarkBaseSyncApiTest extends TestCase
         $this->assertSame('info@formula.co.id', $lead->email);
         $this->assertSame('potential', $lead->qualification_status);
     }
+
+    public function test_push_dispatches_background_continuation_job_when_pending_leads_exceed_immediate_batch(): void
+    {
+        $this->withoutMiddleware(CheckPermission::class);
+        Http::preventStrayRequests();
+        Queue::fake();
+
+        Http::fake(function (Request $request) {
+            $url = $request->url();
+            if (str_contains($url, '/auth/v3/tenant_access_token/internal')) {
+                return Http::response(['code' => 0, 'tenant_access_token' => 'tenant-token']);
+            }
+            if (str_contains($url, '/fields')) {
+                return Http::response([
+                    'code' => 0,
+                    'data' => [
+                        'has_more' => false,
+                        'items' => [
+                            ['field_name' => 'Company Name', 'type' => 1, 'ui_type' => 'Text'],
+                        ],
+                    ],
+                ]);
+            }
+            if (str_contains($url, '/records/batch_create')) {
+                $records = $request->data()['records'] ?? [];
+
+                return Http::response([
+                    'code' => 0,
+                    'data' => [
+                        'records' => array_map(fn ($_, $i) => ['record_id' => 'rec-bg-' . uniqid() . '-' . $i], $records, array_keys($records)),
+                    ],
+                ]);
+            }
+
+            return Http::response(['code' => 0, 'data' => []]);
+        });
+
+        $tenant = Tenant::create(['name' => 'BG Push Tenant', 'slug' => 'bg-push-tenant', 'status' => 'active']);
+        $user = User::create([
+            'tenant_id' => $tenant->id,
+            'name' => 'BG Push User',
+            'email' => 'bg-push@example.com',
+            'password' => bcrypt('password'),
+            'is_active' => true,
+        ]);
+        $integration = LarkIntegration::create([
+            'tenant_id' => $tenant->id,
+            'app_id' => 'cli_bg_push',
+            'app_secret_encrypted' => encrypt('secret'),
+            'enabled_modules' => ['base' => true],
+            'is_active' => true,
+        ]);
+        $baseTable = LarkBaseTable::create([
+            'tenant_id' => $tenant->id,
+            'lark_integration_id' => $integration->id,
+            'app_token' => 'app-bg-push',
+            'table_id' => 'tbl-bg-push',
+            'table_name' => 'BG Push Table',
+            'leadsy_entity_type' => 'lead',
+            'sync_direction' => 'two_way',
+            'field_mapping' => ['company_name' => 'Company Name'],
+            'is_active' => true,
+        ]);
+
+        // Create 105 pending leads (>100 immediate batch limit)
+        for ($i = 1; $i <= 105; $i++) {
+            Lead::withoutEvents(fn () => Lead::create([
+                'tenant_id' => $tenant->id,
+                'company_name' => "PT BG Push {$i}",
+            ]));
+        }
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson("/api/lark/base/mappings/{$baseTable->id}/sync", ['direction' => 'push', 'limit' => 500])
+            ->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('background_continuing', true)
+            ->assertJsonPath('added_count', 100);
+
+        Queue::assertPushed(\App\Jobs\PushLarkBaseJob::class);
+
+        // Execute the queued background job and verify remaining 5 leads are pushed
+        (new \App\Jobs\PushLarkBaseJob($baseTable->id, 500, 100))->handle();
+        $this->assertSame(105, LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)->count());
+    }
 }

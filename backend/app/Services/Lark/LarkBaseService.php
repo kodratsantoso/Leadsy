@@ -1009,6 +1009,7 @@ class LarkBaseService extends LarkService
                         'leadsy_entity_type' => 'lead',
                         'leadsy_entity_id' => (string) $lead->id,
                         'last_lark_updated_at' => now(),
+                        'last_leadsy_updated_at' => $lead->fresh()?->updated_at ?? now(),
                         'last_sync_source' => 'lark',
                     ]
                 );

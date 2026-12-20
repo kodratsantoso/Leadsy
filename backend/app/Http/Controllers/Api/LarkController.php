@@ -514,10 +514,10 @@ class LarkController extends Controller
             }
 
             $startedAt = microtime(true);
-            $timeBudgetSeconds = 70.0; // Stay safely under Cloudflare 100s & Next.js 120s proxy timeout
+            $timeBudgetSeconds = 22.0; // Stay well below 60s gateway/proxy read timeout & K8s probe window
 
             if (function_exists('set_time_limit')) {
-                @set_time_limit(180);
+                @set_time_limit(120);
             }
 
             try {
@@ -527,48 +527,19 @@ class LarkController extends Controller
             }
 
             $limit = min($request->integer('limit', 500), 3000);
+            $syncMaxRecords = min($limit, 100);
 
             // Strict multi-tenant isolation: ONLY push leads belonging to this mapping's tenant.
-            // Lean eager-loading (no unused activities/industry; narrow column select on contacts/aiEvaluations)
-            // prevents PHP memory exhaustion on 1,000+ lead pushes.
-            $leads = Lead::where('tenant_id', $baseTable->tenant_id)
-                ->where(function ($query) use ($baseTable) {
-                    $query->whereNotExists(function ($q) use ($baseTable) {
-                        $q->select(\Illuminate\Support\Facades\DB::raw(1))
-                            ->from('lark_base_record_mappings')
-                            ->whereRaw('lark_base_record_mappings.leadsy_entity_id = CAST(leads.id AS VARCHAR)')
-                            ->where('lark_base_record_mappings.leadsy_entity_type', 'lead')
-                            ->where('lark_base_table_id', $baseTable->id);
-                    })
-                        ->orWhereExists(function ($q) use ($baseTable) {
-                            $q->select(\Illuminate\Support\Facades\DB::raw(1))
-                                ->from('lark_base_record_mappings')
-                                ->whereRaw('lark_base_record_mappings.leadsy_entity_id = CAST(leads.id AS VARCHAR)')
-                                ->where('lark_base_record_mappings.leadsy_entity_type', 'lead')
-                                ->where('lark_base_table_id', $baseTable->id)
-                                ->where(function ($sq) {
-                                    $sq->whereColumn('leads.updated_at', '>', 'lark_base_record_mappings.last_leadsy_updated_at')
-                                        ->orWhereNull('lark_base_record_mappings.last_leadsy_updated_at');
-                                });
-                        });
-                })
-                ->with([
-                    'businessCategory:id,name',
-                    'funnelStage:id,name',
-                    'owner:id,name,email',
-                    'owner.larkSsoUser:id,user_id,lark_user_id',
-                    'presalesOwner:id,name,email',
-                    'presalesOwner.larkSsoUser:id,user_id,lark_user_id',
-                    'csmOwner:id,name,email',
-                    'csmOwner.larkSsoUser:id,user_id,lark_user_id',
-                    'amOwner:id,name,email',
-                    'amOwner.larkSsoUser:id,user_id,lark_user_id',
-                    'contacts:id,lead_id,name,phone',
-                    'aiEvaluations' => fn ($q) => $q->select('id', 'lead_id', 'eligibility_reason', 'presales_analysis', 'presales_recommendation')->latest('id'),
-                    'confidentialityAssessment:id,entity_type,entity_id,score',
-                ])
-                ->limit($limit)
+            // Process an immediate bounded batch (<=100 leads, <=22s) so the UI gets instant counts
+            // without hitting the 60s proxy timeout, and hand off remaining leads to PushLarkBaseJob.
+            $leads = \App\Jobs\PushLarkBaseJob::pendingLeadsQuery($baseTable)
+                ->limit($syncMaxRecords + 1)
                 ->get();
+
+            $hasMoreLeads = $leads->count() > $syncMaxRecords;
+            if ($hasMoreLeads) {
+                $leads = $leads->take($syncMaxRecords);
+            }
 
             // Pre-load existing mappings for this table to avoid N+1 queries
             $existingMappingsByLeadId = \App\Models\LarkBaseRecordMapping::where('lark_base_table_id', $baseTable->id)
@@ -627,7 +598,7 @@ class LarkController extends Controller
 
             $timeBudgetExceeded = false;
             $systemicErrorMessage = null;
-            $batchChunkSize = 100;
+            $batchChunkSize = 50;
 
             // Batch Create in chunks of 100 with bounded per-record fallback & systemic fast-abort
             foreach (array_chunk($creates, $batchChunkSize) as $chunkIndex => $chunk) {
@@ -838,16 +809,25 @@ class LarkController extends Controller
 
             $baseTable->update(['last_push_at' => now()]);
 
-            $pushMessage = $timeBudgetExceeded
-                ? "Sebagian batch ({$count} dari {$attempted} leads) berhasil di-push. Klik Push lagi untuk melanjutkan sisa leads."
-                : ($errors === []
-                    ? "Berhasil push {$count} leads ke Lark Base ({$added} baru, {$updated} diperbarui)."
-                    : "Push selesai dengan " . count($errors) . " error ({$count} berhasil di-push).");
+            $backgroundContinuing = false;
+            if ($systemicErrorMessage === null && ($hasMoreLeads || $timeBudgetExceeded) && $attempted < $limit) {
+                \App\Jobs\PushLarkBaseJob::dispatch($baseTable->id, $limit, $attempted);
+                $backgroundContinuing = true;
+            }
+
+            $pushMessage = $backgroundContinuing
+                ? "Batch awal ({$count} leads: {$added} baru, {$updated} diperbarui) selesai di-push. Sisa leads sedang dilanjutkan otomatis di background."
+                : ($attempted === 0
+                    ? 'Semua leads sudah sinkron (tidak ada perubahan baru untuk di-push).'
+                    : ($errors === []
+                        ? "Berhasil push {$count} leads ke Lark Base ({$added} baru, {$updated} diperbarui)."
+                        : "Push selesai dengan " . count($errors) . " error ({$count} berhasil di-push)."));
 
             return response()->json([
                 'success' => $errors === [],
                 'message' => $pushMessage,
                 'partial' => $timeBudgetExceeded,
+                'background_continuing' => $backgroundContinuing,
                 'synced_count' => $count,
                 'attempted_count' => $attempted,
                 'skipped_count' => $skipped,
